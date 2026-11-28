@@ -682,6 +682,412 @@
     return item;
   }
 
+  function isFiniteNum(v) {
+    return (typeof v === "number" && Number.isFinite(v)) ||
+      (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)));
+  }
+
+  function isValidTimestamp(iso) {
+    if (typeof iso !== "string" || iso.trim() === "") return false;
+    const d = new Date(iso);
+    return !Number.isNaN(d.getTime()) && d.getUTCFullYear() >= 2000;
+  }
+
+  function fmtThroughput(bps) {
+    if (!isFiniteNum(bps)) return "—";
+    const num = Math.max(0, Number(bps));
+    if (num >= 1000 * 1000) return (num / (1000 * 1000)).toFixed(2) + " MB/s";
+    if (num >= 1000) return (num / 1000).toFixed(1) + " KB/s";
+    return Math.round(num) + " B/s";
+  }
+
+  function fmtWatts(w, decimals) {
+    if (!isFiniteNum(w)) return "—";
+    const num = Number(w);
+    if (decimals === 0) return num.toFixed(0) + " W";
+    return num.toFixed(1) + " W";
+  }
+
+  function fmtPowerLimit(w) {
+    if (!isFiniteNum(w)) return "";
+    const num = Number(w);
+    return (Math.abs(num - Math.round(num)) < 0.05 ? Math.round(num).toFixed(0) : num.toFixed(1)) + " W";
+  }
+
+  function formatCPUFreqGov(cpu) {
+    if (!cpu || typeof cpu !== "object") return "";
+    const parts = [];
+    if (isFiniteNum(cpu.freq_mhz) && Number(cpu.freq_mhz) > 0) {
+      parts.push(Math.round(Number(cpu.freq_mhz)) + " MHz");
+    }
+    if (typeof cpu.governor === "string" && cpu.governor.trim() !== "") {
+      parts.push(cpu.governor.trim());
+    }
+    return parts.join(" · ");
+  }
+
+  function fanModeBadgeClass(mode) {
+    switch (String(mode || "").trim().toLowerCase()) {
+      case "auto": return "bg-green-lt";
+      case "manual": return "bg-yellow-lt";
+      case "full": return "bg-red-lt";
+      case "off": return "bg-secondary-lt";
+      default: return "bg-secondary-lt";
+    }
+  }
+
+  function gpuFanBadgeClass(pct) {
+    if (pct >= 85) return "bg-red-lt";
+    if (pct >= 65) return "bg-yellow-lt";
+    if (pct <= 0) return "bg-secondary-lt";
+    return "bg-teal-lt";
+  }
+
+  function gpuPStateBadgeClass(pstate) {
+    const s = String(pstate || "").trim().toUpperCase();
+    if (s === "P0" || s === "P1" || s === "P2") return "bg-purple-lt";
+    if (s === "P8" || s === "P10" || s === "P12") return "bg-secondary-lt";
+    return "bg-azure-lt";
+  }
+
+  function wifiBandFromFreq(freqMhz) {
+    const f = Number(freqMhz);
+    if (f >= 5925 && f <= 7125) return "6 GHz";
+    if (f >= 4900 && f < 5925) return "5 GHz";
+    if (f >= 2400 && f <= 2500) return "2.4 GHz";
+    return "";
+  }
+
+  function wifiSignalQuality(dbm) {
+    const v = Number(dbm);
+    if (v >= -55) return { label: "Excellent", cls: "bg-green-lt" };
+    if (v >= -67) return { label: "Good", cls: "bg-teal-lt" };
+    if (v >= -75) return { label: "Fair", cls: "bg-yellow-lt" };
+    return { label: "Weak", cls: "bg-red-lt" };
+  }
+
+  function ifaceStateClasses(state) {
+    switch (String(state || "").trim().toLowerCase()) {
+      case "up": return { badge: "bg-green-lt", dot: "status-green" };
+      case "down": return { badge: "bg-secondary-lt", dot: "" };
+      default: return { badge: "bg-yellow-lt", dot: "status-yellow" };
+    }
+  }
+
+  function buildFansCard(fans, gpuDevices) {
+    const validFans = (Array.isArray(fans) ? fans : []).filter((f) =>
+      f && typeof f === "object" && !Array.isArray(f) && (isFiniteNum(f.rpm) || isFiniteNum(f.pwm_pct))
+    );
+    const gpuFanDevs = (Array.isArray(gpuDevices) ? gpuDevices : []).filter((d) =>
+      d && typeof d === "object" && !Array.isArray(d) && isFiniteNum(d.fan_speed_pct)
+    );
+    const totalCount = validFans.length + gpuFanDevs.length;
+    if (totalCount === 0) return null;
+
+    const card = el("div", "card");
+    const hdr = el("div", "card-header");
+    hdr.appendChild(el("h3", "card-title", "Fans & Cooling"));
+    const actions = el("div", "card-actions");
+    actions.appendChild(el("span", "badge bg-secondary-lt tabular-nums", totalCount + (totalCount === 1 ? " fan" : " fans")));
+    hdr.appendChild(actions);
+    card.appendChild(hdr);
+
+    const list = el("div", "list-group list-group-flush");
+
+    validFans.forEach((f) => {
+      const item = el("div", "list-group-item py-2");
+      const row = el("div", "d-flex align-items-center justify-content-between gap-2 flex-wrap");
+
+      const left = el("div", "overflow-hidden mw-100");
+      const labelStr = (typeof f.label === "string" && f.label.trim()) ? f.label.trim() : "";
+      const nameStr = (typeof f.name === "string" && f.name.trim()) ? f.name.trim() : "";
+      const chipStr = (typeof f.chip === "string" && f.chip.trim()) ? f.chip.trim() : "";
+      const displayName = labelStr || nameStr || "Fan";
+      const titleEl = el("div", "fw-medium text-truncate", displayName);
+      titleEl.title = displayName;
+      left.appendChild(titleEl);
+
+      const subParts = [];
+      if (chipStr) subParts.push(chipStr);
+      if (labelStr && nameStr && labelStr !== nameStr) subParts.push(nameStr);
+      if (subParts.length > 0) {
+        const subText = subParts.join(" · ");
+        const subEl = el("div", "text-secondary small font-monospace text-truncate", subText);
+        subEl.title = subText;
+        left.appendChild(subEl);
+      }
+      row.appendChild(left);
+
+      const right = el("div", "d-flex align-items-center gap-2 flex-wrap ms-auto");
+      if (isFiniteNum(f.rpm)) {
+        const rpm = Math.max(0, Math.round(Number(f.rpm)));
+        right.appendChild(el("span", "fw-medium tabular-nums" + (rpm === 0 ? " text-secondary" : ""), rpm + " RPM"));
+      }
+      if (isFiniteNum(f.pwm_pct)) {
+        const pwm = Math.max(0, Math.min(100, Math.round(Number(f.pwm_pct))));
+        right.appendChild(el("span", "badge bg-azure-lt tabular-nums", "PWM " + pwm + "%"));
+      }
+      if (typeof f.mode === "string" && f.mode.trim() !== "") {
+        const modeStr = f.mode.trim();
+        right.appendChild(el("span", "badge " + fanModeBadgeClass(modeStr), modeStr));
+      }
+      row.appendChild(right);
+      item.appendChild(row);
+      list.appendChild(item);
+    });
+
+    gpuFanDevs.forEach((dev) => {
+      const item = el("div", "list-group-item py-2");
+      const row = el("div", "d-flex align-items-center justify-content-between gap-2 flex-wrap");
+
+      const left = el("div", "overflow-hidden mw-100");
+      const label = (Array.isArray(gpuDevices) && gpuDevices.length > 1) ? ("GPU " + (dev.index ?? 0) + " Fan") : "GPU Fan";
+      left.appendChild(el("div", "fw-medium text-truncate", label));
+      if (typeof dev.name === "string" && dev.name.trim() !== "") {
+        const nameEl = el("div", "text-secondary small text-truncate", dev.name.trim());
+        nameEl.title = dev.name.trim();
+        left.appendChild(nameEl);
+      }
+      row.appendChild(left);
+
+      const pct = Math.max(0, Math.min(100, Math.round(Number(dev.fan_speed_pct))));
+      const right = el("div", "d-flex align-items-center gap-2 ms-auto");
+      right.appendChild(el("span", "badge tabular-nums " + gpuFanBadgeClass(pct), pct + "%"));
+      row.appendChild(right);
+      item.appendChild(row);
+      list.appendChild(item);
+    });
+
+    card.appendChild(list);
+    return card;
+  }
+
+  function buildPowerClocksCard(cpu, power, gpuDevices) {
+    const pwr = (power && typeof power === "object" && !Array.isArray(power)) ? power : null;
+    const hasGPUPower = Boolean(pwr && isFiniteNum(pwr.gpu_draw_w));
+    const hasCPUPower = Boolean(pwr && isFiniteNum(pwr.cpu_draw_w));
+    const cpuFreqGov = formatCPUFreqGov(cpu);
+    const gpuClockDevs = (Array.isArray(gpuDevices) ? gpuDevices : []).filter((d) =>
+      d && typeof d === "object" && !Array.isArray(d) && (
+        (typeof d.pstate === "string" && d.pstate.trim() !== "") ||
+        (isFiniteNum(d.clock_gpu_mhz) && Number(d.clock_gpu_mhz) >= 0) ||
+        (isFiniteNum(d.clock_mem_mhz) && Number(d.clock_mem_mhz) >= 0)
+      )
+    );
+
+    if (!hasGPUPower && !hasCPUPower && !cpuFreqGov && gpuClockDevs.length === 0) {
+      return null;
+    }
+
+    const card = el("div", "card");
+    const hdr = el("div", "card-header");
+    hdr.appendChild(el("h3", "card-title", "Power & Clocks"));
+    if (hasGPUPower || hasCPUPower) {
+      const totalDraw = (hasGPUPower ? Math.max(0, Number(pwr.gpu_draw_w)) : 0) +
+        (hasCPUPower ? Math.max(0, Number(pwr.cpu_draw_w)) : 0);
+      const actions = el("div", "card-actions");
+      actions.appendChild(el("span", "badge bg-secondary-lt tabular-nums", totalDraw.toFixed(1) + " W"));
+      hdr.appendChild(actions);
+    }
+    card.appendChild(hdr);
+
+    const body = el("div", "card-body");
+    const dg = el("div", "datagrid");
+
+    if (hasGPUPower) {
+      const draw = Math.max(0, Number(pwr.gpu_draw_w));
+      const hasLimit = isFiniteNum(pwr.gpu_limit_w) && Number(pwr.gpu_limit_w) > 0;
+      const pwrText = draw.toFixed(1) + " W" + (hasLimit ? (" / " + fmtPowerLimit(pwr.gpu_limit_w)) : "");
+      const wrap = el("div");
+      wrap.appendChild(el("div", "fw-medium tabular-nums" + (hasLimit ? " mb-1" : ""), pwrText));
+      if (hasLimit) {
+        const pct = (draw / Number(pwr.gpu_limit_w)) * 100;
+        wrap.appendChild(makeProgress(pct, "GPU power draw", pwrText));
+      }
+      dg.appendChild(makeDatagridItem("GPU Power", wrap));
+    }
+
+    if (hasCPUPower) {
+      const cpuDraw = Math.max(0, Number(pwr.cpu_draw_w));
+      dg.appendChild(makeDatagridItem("CPU Power", el("span", "fw-medium tabular-nums", fmtWatts(cpuDraw, 1))));
+    }
+
+    if (cpuFreqGov) {
+      dg.appendChild(makeDatagridItem("CPU Clock & Governor", el("span", "fw-medium tabular-nums", cpuFreqGov)));
+    }
+
+    if (gpuClockDevs.length > 0) {
+      const wrap = el("div", "d-flex flex-column gap-1");
+      const showGPUIndex = Array.isArray(gpuDevices) && gpuDevices.length > 1;
+      gpuClockDevs.forEach((dev) => {
+        const line = el("div", "d-flex align-items-center gap-2 flex-wrap tabular-nums");
+        if (showGPUIndex) {
+          line.appendChild(el("span", "text-secondary small", "GPU " + (dev.index ?? 0)));
+        }
+        const pstate = (typeof dev.pstate === "string" && dev.pstate.trim()) ? dev.pstate.trim() : "";
+        if (pstate) {
+          const psBadge = el("span", "badge " + gpuPStateBadgeClass(pstate), pstate);
+          psBadge.title = "Performance State";
+          line.appendChild(psBadge);
+        }
+        const hasCore = isFiniteNum(dev.clock_gpu_mhz) && Number(dev.clock_gpu_mhz) >= 0;
+        const hasMem = isFiniteNum(dev.clock_mem_mhz) && Number(dev.clock_mem_mhz) >= 0;
+        let clkText = "";
+        if (hasCore && hasMem) {
+          clkText = Math.round(Number(dev.clock_gpu_mhz)) + " / " + Math.round(Number(dev.clock_mem_mhz)) + " MHz";
+        } else if (hasCore) {
+          clkText = "GPU " + Math.round(Number(dev.clock_gpu_mhz)) + " MHz";
+        } else if (hasMem) {
+          clkText = "Mem " + Math.round(Number(dev.clock_mem_mhz)) + " MHz";
+        }
+        if (clkText) {
+          if (pstate) line.appendChild(el("span", "text-secondary", "·"));
+          const clkSpan = el("span", "fw-medium", clkText);
+          if (hasCore && hasMem) clkSpan.title = "GPU Core / Memory clock";
+          line.appendChild(clkSpan);
+        }
+        wrap.appendChild(line);
+      });
+      dg.appendChild(makeDatagridItem("GPU P-State & Clocks", wrap));
+    }
+
+    body.appendChild(dg);
+    card.appendChild(body);
+    return card;
+  }
+
+  function buildNetworkCard(net) {
+    if (!net || typeof net !== "object" || Array.isArray(net)) return null;
+    const wifi = (net.wifi && typeof net.wifi === "object" && !Array.isArray(net.wifi)) ? net.wifi : null;
+    const ifaces = Array.isArray(net.interfaces)
+      ? net.interfaces.filter((i) => i && typeof i === "object" && !Array.isArray(i) && typeof i.name === "string" && i.name.trim() !== "")
+      : [];
+    const isStale = Boolean(net.stale);
+    const hasValidUpdatedAt = isValidTimestamp(net.updated_at);
+    if (!wifi && ifaces.length === 0 && !isStale) return null;
+
+    const card = el("div", "card");
+    const hdr = el("div", "card-header");
+    hdr.appendChild(el("h3", "card-title", "Host Network & Wi-Fi"));
+
+    const actions = el("div", "card-actions d-flex align-items-center gap-1 flex-wrap");
+    if (wifi) {
+      actions.appendChild(el("span", "badge " + (wifi.connected ? "bg-green-lt" : "bg-red-lt"), wifi.connected ? "Connected" : "Disconnected"));
+    }
+    if (isStale) {
+      const staleBadge = el("span", "badge bg-yellow-lt", "Stale");
+      if (hasValidUpdatedAt) staleBadge.title = "Last updated " + fmtTime(net.updated_at);
+      actions.appendChild(staleBadge);
+    }
+    if (actions.childNodes.length > 0) hdr.appendChild(actions);
+    card.appendChild(hdr);
+
+    const body = el("div", "card-body");
+
+    if (wifi) {
+      if (wifi.connected) {
+        const dg = el("div", "datagrid");
+
+        const ssidWrap = el("div", "d-flex align-items-center gap-2 flex-wrap overflow-hidden mw-100");
+        const ssidText = (typeof wifi.ssid === "string" && wifi.ssid.length > 0) ? wifi.ssid : "Hidden / unknown";
+        const ssidEl = el("span", "fw-medium text-truncate mw-100", ssidText);
+        ssidEl.title = ssidText;
+        ssidWrap.appendChild(ssidEl);
+        if (typeof wifi.interface === "string" && wifi.interface.trim() !== "") {
+          ssidWrap.appendChild(el("span", "badge bg-secondary-lt font-monospace", wifi.interface.trim()));
+        }
+        dg.appendChild(makeDatagridItem("SSID", ssidWrap));
+
+        if (isFiniteNum(wifi.freq_mhz) && Number(wifi.freq_mhz) > 0) {
+          const freq = Math.round(Number(wifi.freq_mhz));
+          const band = wifiBandFromFreq(freq);
+          dg.appendChild(makeDatagridItem("Band / Frequency", el("span", "tabular-nums", freq + " MHz" + (band ? (" · " + band) : ""))));
+        }
+
+        if (isFiniteNum(wifi.signal_dbm)) {
+          const dbm = Math.round(Number(wifi.signal_dbm));
+          const qual = wifiSignalQuality(dbm);
+          const sigWrap = el("div", "d-flex align-items-center gap-2 flex-wrap tabular-nums");
+          sigWrap.appendChild(el("span", "fw-medium", dbm + " dBm"));
+          sigWrap.appendChild(el("span", "badge " + qual.cls, qual.label));
+          dg.appendChild(makeDatagridItem("Signal", sigWrap));
+        }
+
+        const hasRxRate = isFiniteNum(wifi.rx_bitrate_mbps) && Number(wifi.rx_bitrate_mbps) >= 0;
+        const hasTxRate = isFiniteNum(wifi.tx_bitrate_mbps) && Number(wifi.tx_bitrate_mbps) >= 0;
+        if (hasRxRate || hasTxRate) {
+          let rateText = "";
+          if (hasRxRate && hasTxRate) {
+            rateText = "RX " + Number(wifi.rx_bitrate_mbps).toFixed(1) + " / TX " + Number(wifi.tx_bitrate_mbps).toFixed(1) + " Mbps";
+          } else if (hasRxRate) {
+            rateText = "RX " + Number(wifi.rx_bitrate_mbps).toFixed(1) + " Mbps";
+          } else {
+            rateText = "TX " + Number(wifi.tx_bitrate_mbps).toFixed(1) + " Mbps";
+          }
+          dg.appendChild(makeDatagridItem("Link Rate", el("span", "tabular-nums", rateText)));
+        }
+
+        if (typeof wifi.ipv4 === "string" && wifi.ipv4.trim() !== "") {
+          dg.appendChild(makeDatagridItem("IPv4", el("span", "font-monospace tabular-nums", wifi.ipv4.trim())));
+        }
+
+        const hasRxBps = isFiniteNum(wifi.rx_bytes_per_sec) && Number(wifi.rx_bytes_per_sec) >= 0;
+        const hasTxBps = isFiniteNum(wifi.tx_bytes_per_sec) && Number(wifi.tx_bytes_per_sec) >= 0;
+        if (hasRxBps || hasTxBps) {
+          const tpParts = [];
+          if (hasRxBps) tpParts.push("RX " + fmtThroughput(wifi.rx_bytes_per_sec));
+          if (hasTxBps) tpParts.push("TX " + fmtThroughput(wifi.tx_bytes_per_sec));
+          dg.appendChild(makeDatagridItem("Throughput", el("span", "tabular-nums", tpParts.join(" · "))));
+        }
+
+        body.appendChild(dg);
+      } else {
+        const ifaceLabel = (typeof wifi.interface === "string" && wifi.interface.trim() !== "") ? (" (" + wifi.interface.trim() + ")") : "";
+        body.appendChild(el("div", "text-secondary small", "Wi-Fi" + ifaceLabel + " is currently disconnected."));
+      }
+    } else if (isStale) {
+      body.appendChild(el("div", "text-secondary small", "Host network telemetry is stale."));
+    }
+
+    if (isStale && hasValidUpdatedAt) {
+      body.appendChild(el("div", "text-secondary small mt-2 tabular-nums", "Last updated " + fmtTime(net.updated_at)));
+    }
+
+    if (ifaces.length > 0) {
+      const ifaceSection = el("div", body.childNodes.length > 0 ? "mt-3 pt-3 border-top" : "");
+      ifaceSection.appendChild(el("div", "subheader mb-2", "Interfaces"));
+      const pillWrap = el("div", "d-flex flex-wrap gap-2");
+      ifaces.forEach((iface) => {
+        const name = iface.name.trim();
+        const stCls = ifaceStateClasses(iface.state);
+        const pill = el("span", "badge d-inline-flex align-items-center gap-1 font-monospace " + stCls.badge);
+        pill.appendChild(el("span", "status-dot" + (stCls.dot ? (" " + stCls.dot) : "")));
+        pill.appendChild(document.createTextNode(name));
+
+        const tipParts = [name];
+        if (typeof iface.type === "string" && iface.type.trim()) tipParts.push(iface.type.trim());
+        if (typeof iface.state === "string" && iface.state.trim()) tipParts.push(iface.state.trim());
+        if (typeof iface.ipv4 === "string" && iface.ipv4.trim()) tipParts.push(iface.ipv4.trim());
+        const hasIfaceRxBps = isFiniteNum(iface.rx_bytes_per_sec) && Number(iface.rx_bytes_per_sec) >= 0;
+        const hasIfaceTxBps = isFiniteNum(iface.tx_bytes_per_sec) && Number(iface.tx_bytes_per_sec) >= 0;
+        const hasIfaceRxBytes = isFiniteNum(iface.rx_bytes) && Number(iface.rx_bytes) >= 0;
+        const hasIfaceTxBytes = isFiniteNum(iface.tx_bytes) && Number(iface.tx_bytes) >= 0;
+        if (hasIfaceRxBps || hasIfaceTxBps) {
+          tipParts.push("RX " + (hasIfaceRxBps ? fmtThroughput(iface.rx_bytes_per_sec) : "—") + " / TX " + (hasIfaceTxBps ? fmtThroughput(iface.tx_bytes_per_sec) : "—"));
+        } else if (hasIfaceRxBytes || hasIfaceTxBytes) {
+          tipParts.push("RX " + (hasIfaceRxBytes ? fmtBytes(iface.rx_bytes) : "—") + " / TX " + (hasIfaceTxBytes ? fmtBytes(iface.tx_bytes) : "—"));
+        }
+        pill.title = tipParts.join(" · ");
+        pillWrap.appendChild(pill);
+      });
+      ifaceSection.appendChild(pillWrap);
+      body.appendChild(ifaceSection);
+    }
+
+    card.appendChild(body);
+    return card;
+  }
+
   function renderSystem(sys) {
     const hwGrid = document.getElementById("hw-grid");
     const subtitle = document.getElementById("page-subtitle");
@@ -701,11 +1107,15 @@
     const mem = sys.memory || {};
     const disk = sys.disk || {};
 
+    const cpuFreqGov = formatCPUFreqGov(cpu);
+    const cpuSub = "Load " + (cpu.load_1 ?? 0).toFixed(2) + " / " + (cpu.load_5 ?? 0).toFixed(2) + " / " + (cpu.load_15 ?? 0).toFixed(2) +
+      (cpuFreqGov ? (" · " + cpuFreqGov) : "");
+
     hwGrid.appendChild(makeKPICard(
       "CPU Usage",
       (cpu.usage_pct ?? 0).toFixed(1) + "%",
       (cpu.cores || 0) + " cores",
-      "Load " + (cpu.load_1 ?? 0).toFixed(2) + " / " + (cpu.load_5 ?? 0).toFixed(2) + " / " + (cpu.load_15 ?? 0).toFixed(2),
+      cpuSub,
       cpu.usage_pct ?? 0
     ));
 
@@ -752,26 +1162,48 @@
     const gpuSection = document.getElementById("gpu-section");
     const gpuBody = document.getElementById("gpu-body");
     const gpuDriver = document.getElementById("gpu-driver");
+    const gpuDevices = (sys.gpu && sys.gpu.available && Array.isArray(sys.gpu.devices))
+      ? sys.gpu.devices.filter((d) => d && typeof d === "object" && !Array.isArray(d))
+      : [];
     if (gpuSection && gpuBody) {
-      if (sys.gpu && sys.gpu.available && sys.gpu.devices && sys.gpu.devices.length > 0) {
+      if (gpuDevices.length > 0) {
         gpuSection.classList.remove("d-none");
         clear(gpuBody);
         const row = el("div", "row row-cards");
-        if (gpuDriver) gpuDriver.textContent = "Driver " + (sys.gpu.devices[0].driver_version || "N/A");
+        if (gpuDriver) gpuDriver.textContent = "Driver " + (gpuDevices[0].driver_version || "N/A");
 
-        sys.gpu.devices.forEach((dev) => {
-          const col = el("div", sys.gpu.devices.length > 1 ? "col-lg-6" : "col-12");
+        gpuDevices.forEach((dev) => {
+          const col = el("div", gpuDevices.length > 1 ? "col-lg-6" : "col-12");
           const card = el("div", "card card-sm");
           const cardHdr = el("div", "card-header py-2");
-          cardHdr.appendChild(el("div", "card-title h4 mb-0", "GPU " + dev.index + " · " + dev.name));
+          cardHdr.appendChild(el("div", "card-title h4 mb-0", "GPU " + (dev.index ?? 0) + " · " + (dev.name || "Unknown")));
           const actions = el("div", "card-actions btn-list");
-          if (dev.temp_c != null) {
-            const tempCls = dev.temp_c >= 85 ? "bg-red-lt" : (dev.temp_c >= 75 ? "bg-yellow-lt" : "bg-azure-lt");
-            actions.appendChild(el("span", "badge tabular-nums " + tempCls, dev.temp_c.toFixed(0) + " °C"));
+          if (isFiniteNum(dev.temp_c)) {
+            const tempC = Number(dev.temp_c);
+            const tempCls = tempC >= 85 ? "bg-red-lt" : (tempC >= 75 ? "bg-yellow-lt" : "bg-azure-lt");
+            actions.appendChild(el("span", "badge tabular-nums " + tempCls, tempC.toFixed(0) + " °C"));
           }
-          if (dev.power_draw_w != null) {
-            const pwr = dev.power_draw_w.toFixed(0) + "W" + (dev.power_limit_w ? (" / " + dev.power_limit_w.toFixed(0) + "W") : "");
+          if (isFiniteNum(dev.power_draw_w)) {
+            const pwrDraw = Math.max(0, Number(dev.power_draw_w));
+            const hasLim = isFiniteNum(dev.power_limit_w) && Number(dev.power_limit_w) > 0;
+            const pwr = pwrDraw.toFixed(0) + "W" + (hasLim ? (" / " + Number(dev.power_limit_w).toFixed(0) + "W") : "");
             actions.appendChild(el("span", "badge bg-secondary-lt tabular-nums", pwr));
+          }
+          if (isFiniteNum(dev.fan_speed_pct)) {
+            const fanPct = Math.max(0, Math.min(100, Math.round(Number(dev.fan_speed_pct))));
+            actions.appendChild(el("span", "badge tabular-nums " + gpuFanBadgeClass(fanPct), "Fan " + fanPct + "%"));
+          }
+          if (typeof dev.pstate === "string" && dev.pstate.trim() !== "") {
+            const ps = dev.pstate.trim();
+            const psEl = el("span", "badge tabular-nums " + gpuPStateBadgeClass(ps), ps);
+            psEl.title = "Performance State";
+            actions.appendChild(psEl);
+          }
+          if (isFiniteNum(dev.clock_gpu_mhz) && Number(dev.clock_gpu_mhz) >= 0) {
+            actions.appendChild(el("span", "badge bg-secondary-lt tabular-nums", "GPU " + Math.round(Number(dev.clock_gpu_mhz)) + " MHz"));
+          }
+          if (isFiniteNum(dev.clock_mem_mhz) && Number(dev.clock_mem_mhz) >= 0) {
+            actions.appendChild(el("span", "badge bg-secondary-lt tabular-nums", "Mem " + Math.round(Number(dev.clock_mem_mhz)) + " MHz"));
           }
           cardHdr.appendChild(actions);
           card.appendChild(cardHdr);
@@ -780,13 +1212,15 @@
           const dg = el("div", "datagrid");
 
           const utilWrap = el("div");
-          utilWrap.appendChild(el("div", "fw-medium tabular-nums mb-1", dev.util_pct != null ? (dev.util_pct.toFixed(0) + "%") : "N/A"));
-          utilWrap.appendChild(makeProgress(dev.util_pct ?? 0, "GPU core utilization"));
+          utilWrap.appendChild(el("div", "fw-medium tabular-nums mb-1", isFiniteNum(dev.util_pct) ? (Number(dev.util_pct).toFixed(0) + "%") : "N/A"));
+          utilWrap.appendChild(makeProgress(isFiniteNum(dev.util_pct) ? Number(dev.util_pct) : 0, "GPU core utilization"));
           dg.appendChild(makeDatagridItem("Core Utilization", utilWrap));
 
-          const vramPct = (dev.mem_used_mib != null && dev.mem_total_mib) ? ((dev.mem_used_mib / dev.mem_total_mib) * 100) : 0;
-          const vramStr = (dev.mem_used_mib != null && dev.mem_total_mib != null)
-            ? (Math.round(dev.mem_used_mib) + " / " + Math.round(dev.mem_total_mib) + " MiB")
+          const vramPct = (isFiniteNum(dev.mem_used_mib) && isFiniteNum(dev.mem_total_mib) && Number(dev.mem_total_mib) > 0)
+            ? ((Number(dev.mem_used_mib) / Number(dev.mem_total_mib)) * 100)
+            : 0;
+          const vramStr = (isFiniteNum(dev.mem_used_mib) && isFiniteNum(dev.mem_total_mib))
+            ? (Math.round(Number(dev.mem_used_mib)) + " / " + Math.round(Number(dev.mem_total_mib)) + " MiB")
             : "N/A";
           const vramWrap = el("div");
           vramWrap.appendChild(el("div", "fw-medium tabular-nums mb-1", vramStr));
@@ -805,6 +1239,31 @@
         gpuBody.appendChild(row);
       } else {
         gpuSection.classList.add("d-none");
+      }
+    }
+
+    // Hardware Details row: Fans & Cooling, Power & Clocks, Host Network & Wi-Fi
+    const hwDetailsRow = document.getElementById("hw-details-row");
+    if (hwDetailsRow) {
+      clear(hwDetailsRow);
+      const detailCards = [
+        buildFansCard(sys.fans, gpuDevices),
+        buildPowerClocksCard(cpu, sys.power, gpuDevices),
+        buildNetworkCard(sys.network)
+      ].filter(Boolean);
+
+      if (detailCards.length > 0) {
+        const colCls = detailCards.length === 1
+          ? "col-12"
+          : (detailCards.length === 2 ? "col-12 col-lg-6" : "col-12 col-lg-4");
+        detailCards.forEach((card) => {
+          const col = el("div", colCls);
+          col.appendChild(card);
+          hwDetailsRow.appendChild(col);
+        });
+        hwDetailsRow.classList.remove("d-none");
+      } else {
+        hwDetailsRow.classList.add("d-none");
       }
     }
 

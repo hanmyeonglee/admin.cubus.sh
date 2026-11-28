@@ -428,10 +428,23 @@ func TestTablerStaticVendoringAndStrictCSP(t *testing.T) {
 		"tailReconnecting",
 		"clearTailReconnectTimer",
 		"resetTailDedup",
+		"buildFansCard",
+		"buildPowerClocksCard",
+		"buildNetworkCard",
+		"isValidTimestamp",
+		"hw-details-row",
 	} {
 		if !strings.Contains(jsBody, required) {
 			t.Fatalf("admin.js missing required safety/lifecycle pattern %q", required)
 		}
+	}
+	// Ensure zero non-Tabler Tailwind min-w-0 class regressions or inline event handlers in admin.js
+	if strings.Contains(jsBody, "min-w-0") {
+		t.Fatalf("admin.js contains non-Tabler class min-w-0")
+	}
+	jsInlineHandler := regexp.MustCompile(`setAttribute\s*\(\s*["']on[a-z]+["']`)
+	if m := jsInlineHandler.FindString(jsBody); m != "" {
+		t.Fatalf("admin.js contains forbidden inline event handler attribute %q", m)
 	}
 
 	// 4. SSR app pages render with Tabler CSS+JS, Chart.js (overview), ?v=<hash>, strict CSP, zero modal-backdrop,
@@ -494,6 +507,9 @@ func TestTablerStaticVendoringAndStrictCSP(t *testing.T) {
 	ovBody := assertPageSecure(t, h, "/", devSrv.assetVersion)
 	if !strings.Contains(ovBody, `src="/static/vendor/chart.umd.min.js?v=`+devSrv.assetVersion+`"`) {
 		t.Fatalf("GET / missing versioned chart.umd.min.js script tag")
+	}
+	if !strings.Contains(ovBody, `id="hw-details-row"`) {
+		t.Fatalf("GET / missing hw-details-row container")
 	}
 	for _, p := range []string{"/", "/access", "/logs", "/audit", "/services/artifact"} {
 		body := assertPageSecure(t, h, p, devSrv.assetVersion)
@@ -1684,5 +1700,242 @@ func TestUsersAndAccessControlPlaneRoutesAuditAndSecurity(t *testing.T) {
 	keyAudit := seenActions["api_key.create"]
 	if keyAudit.TargetID != choiceKeyID || !strings.Contains(string(keyAudit.Details), `"key_prefix":"`+keyPrefix+`"`) || !strings.Contains(string(keyAudit.Details), `"owner":"platform"`) {
 		t.Fatalf("unexpected api_key.create audit record: %+v details=%s", keyAudit, string(keyAudit.Details))
+	}
+}
+
+func TestOverviewHardwareTelemetryPassThroughAndCSP(t *testing.T) {
+	systemPayload := map[string]any{
+		"collected_at": "2026-11-28T14:40:00Z",
+		"host": map[string]any{
+			"hostname":       "cubus-host",
+			"os":             "Ubuntu 24.04",
+			"kernel":         "6.8.0",
+			"uptime_seconds": 86400,
+		},
+		"cpu": map[string]any{
+			"usage_pct": 12.5,
+			"cores":     8,
+			"load_1":    0.42,
+			"load_5":    0.35,
+			"load_15":   0.28,
+			"freq_mhz":  800,
+			"governor":  "powersave",
+		},
+		"memory": map[string]any{
+			"total_bytes": 16 << 30,
+			"used_bytes":  4 << 30,
+			"usage_pct":   25.0,
+		},
+		"disk": map[string]any{
+			"mount_hint":      "/",
+			"total_bytes":     500 << 30,
+			"used_bytes":      100 << 30,
+			"available_bytes": 400 << 30,
+			"usage_pct":       20.0,
+		},
+		"fans": []map[string]any{
+			{"chip": "nct6793", "name": "fan1", "rpm": 0, "pwm_pct": 20, "mode": "auto"},
+			{"chip": "nct6793", "name": "fan2", "label": "CPU <script>alert(1)</script>", "rpm": 424, "pwm_pct": 13, "mode": "auto"},
+		},
+		"gpu": map[string]any{
+			"available": true,
+			"devices": []map[string]any{
+				{
+					"index":          0,
+					"name":           "NVIDIA GeForce RTX 3060",
+					"uuid":           "GPU-1234",
+					"util_pct":       18.0,
+					"mem_used_mib":   512.0,
+					"mem_total_mib":  12288.0,
+					"temp_c":         44.0,
+					"power_draw_w":   10.6,
+					"power_limit_w":  120.0,
+					"driver_version": "550.54",
+					"fan_speed_pct":  37,
+					"pstate":         "P8",
+					"clock_gpu_mhz":  139,
+					"clock_mem_mhz":  405,
+				},
+			},
+		},
+		"power": map[string]any{
+			"gpu_draw_w":  10.6,
+			"gpu_limit_w": 120.0,
+			"cpu_draw_w":  14.2,
+		},
+		"network": map[string]any{
+			"updated_at": "2026-11-28T14:40:00Z",
+			"stale":      false,
+			"wifi": map[string]any{
+				"interface":        "wlp3s0",
+				"connected":        true,
+				"ssid":             `Evil"><img src=x onerror=alert(1)>`,
+				"freq_mhz":         5805,
+				"signal_dbm":       -41,
+				"rx_bitrate_mbps":  600.4,
+				"tx_bitrate_mbps":  432.4,
+				"ipv4":             "192.168.1.42",
+				"rx_bytes_per_sec": 125000,
+				"tx_bytes_per_sec": 48200,
+			},
+			"interfaces": []map[string]any{
+				{"name": "wlp3s0", "type": "wifi", "state": "up", "ipv4": "192.168.1.42", "rx_bytes": 1024, "tx_bytes": 2048, "rx_bytes_per_sec": 125000, "tx_bytes_per_sec": 48200},
+				{"name": "enp2s0", "type": "ethernet", "state": "down", "rx_bytes": 0, "tx_bytes": 0},
+				{"name": "tailscale0", "type": "vpn", "state": "up", "ipv4": "100.64.0.1", "rx_bytes": 4096, "tx_bytes": 8192},
+			},
+		},
+		"history": []any{},
+	}
+
+	opsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ops/v1/system":
+			_ = json.NewEncoder(w).Encode(systemPayload)
+		case "/ops/v1/containers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"containers": []any{}})
+		case "/ops/v1/services":
+			_ = json.NewEncoder(w).Encode(map[string]any{"services": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer opsSrv.Close()
+
+	pfx := netip.MustParsePrefix("127.0.0.0/8")
+	cfg := config.Config{
+		PublicBaseURL:    "http://127.0.0.1:8000",
+		PublicIsLoopback: true,
+		AuthMode:         config.AuthModeDev,
+		DevAuthEmail:     "owner@cubus.sh",
+		AllowedEmails:    map[string]struct{}{"owner@cubus.sh": {}},
+		AdminNetworkCIDR: &pfx,
+		OpsAgentURL:      opsSrv.URL,
+	}
+
+	st := store.NewMemoryStore()
+	authenticator, err := auth.NewAuthenticator(context.Background(), cfg, st, auth.AuthenticatorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsCli := clients.NewOpsClient(cfg.OpsAgentURL, "")
+	svcCli := clients.NewServiceClient(cfg, opsCli)
+	srv, err := New(cfg, st, authenticator, opsCli, nil, svcCli, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// Verify GET / serves strict CSP + hw-details-row without inline styles or handlers.
+	pageReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	pageReq.RemoteAddr = "127.0.0.1:50399"
+	pageRec := httptest.NewRecorder()
+	h.ServeHTTP(pageRec, pageReq)
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET / returned %d: %s", pageRec.Code, pageRec.Body.String())
+	}
+	if csp := pageRec.Header().Get("Content-Security-Policy"); csp != adminCSP {
+		t.Fatalf("GET / unexpected CSP %q (want %q)", csp, adminCSP)
+	}
+	if !strings.Contains(pageRec.Body.String(), `id="hw-details-row"`) {
+		t.Fatalf("GET / missing hw-details-row element")
+	}
+
+	// Verify /api/overview preserves all new hardware telemetry fields intact with strict API headers.
+	req := httptest.NewRequest(http.MethodGet, "/api/overview", nil)
+	req.RemoteAddr = "127.0.0.1:50400"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview returned %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("GET /api/overview unexpected Content-Type %q", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("GET /api/overview unexpected Cache-Control %q", cc)
+	}
+
+	var parsed struct {
+		System struct {
+			CPU struct {
+				FreqMHz  float64 `json:"freq_mhz"`
+				Governor string  `json:"governor"`
+			} `json:"cpu"`
+			Fans []struct {
+				Chip   string   `json:"chip"`
+				Name   string   `json:"name"`
+				Label  string   `json:"label"`
+				RPM    int      `json:"rpm"`
+				PWMPct *float64 `json:"pwm_pct"`
+				Mode   string   `json:"mode"`
+			} `json:"fans"`
+			GPU struct {
+				Devices []struct {
+					FanSpeedPct *float64 `json:"fan_speed_pct"`
+					PState      string   `json:"pstate"`
+					ClockGPUMHz *float64 `json:"clock_gpu_mhz"`
+					ClockMemMHz *float64 `json:"clock_mem_mhz"`
+				} `json:"devices"`
+			} `json:"gpu"`
+			Power *struct {
+				GPUDrawW  *float64 `json:"gpu_draw_w"`
+				GPULimitW *float64 `json:"gpu_limit_w"`
+				CPUDrawW  *float64 `json:"cpu_draw_w"`
+			} `json:"power"`
+			Network *struct {
+				Stale bool `json:"stale"`
+				WiFi  *struct {
+					Interface     string  `json:"interface"`
+					Connected     bool    `json:"connected"`
+					SSID          string  `json:"ssid"`
+					FreqMHz       float64 `json:"freq_mhz"`
+					SignalDBM     int     `json:"signal_dbm"`
+					RxBitrateMbps float64 `json:"rx_bitrate_mbps"`
+					TxBitrateMbps float64 `json:"tx_bitrate_mbps"`
+					IPv4          string  `json:"ipv4"`
+				} `json:"wifi"`
+				Interfaces []struct {
+					Name  string `json:"name"`
+					State string `json:"state"`
+				} `json:"interfaces"`
+			} `json:"network"`
+		} `json:"system"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode /api/overview: %v", err)
+	}
+	if parsed.System.CPU.FreqMHz != 800 || parsed.System.CPU.Governor != "powersave" {
+		t.Fatalf("unexpected cpu freq/governor: %+v", parsed.System.CPU)
+	}
+	if len(parsed.System.Fans) != 2 || parsed.System.Fans[0].RPM != 0 || parsed.System.Fans[1].RPM != 424 ||
+		parsed.System.Fans[0].PWMPct == nil || *parsed.System.Fans[0].PWMPct != 20 {
+		t.Fatalf("unexpected fans: %+v", parsed.System.Fans)
+	}
+	if len(parsed.System.GPU.Devices) != 1 || parsed.System.GPU.Devices[0].PState != "P8" ||
+		parsed.System.GPU.Devices[0].FanSpeedPct == nil || *parsed.System.GPU.Devices[0].FanSpeedPct != 37 ||
+		parsed.System.GPU.Devices[0].ClockGPUMHz == nil || *parsed.System.GPU.Devices[0].ClockGPUMHz != 139 ||
+		parsed.System.GPU.Devices[0].ClockMemMHz == nil || *parsed.System.GPU.Devices[0].ClockMemMHz != 405 {
+		t.Fatalf("unexpected gpu device telemetry: %+v", parsed.System.GPU.Devices)
+	}
+	if parsed.System.Power == nil || parsed.System.Power.GPUDrawW == nil || *parsed.System.Power.GPUDrawW != 10.6 ||
+		parsed.System.Power.CPUDrawW == nil || *parsed.System.Power.CPUDrawW != 14.2 {
+		t.Fatalf("unexpected power telemetry: %+v", parsed.System.Power)
+	}
+	if parsed.System.Network == nil || parsed.System.Network.WiFi == nil ||
+		parsed.System.Network.WiFi.FreqMHz != 5805 || parsed.System.Network.WiFi.SignalDBM != -41 ||
+		len(parsed.System.Network.Interfaces) != 3 {
+		t.Fatalf("unexpected network telemetry: %+v", parsed.System.Network)
+	}
+
+	// Verify /api/stream/metrics connects with proper SSE headers when ops-agent returns the extended payload.
+	sCtx, sCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer sCancel()
+	sReq := httptest.NewRequest(http.MethodGet, "/api/stream/metrics", nil).WithContext(sCtx)
+	sReq.RemoteAddr = "127.0.0.1:50401"
+	sRec := httptest.NewRecorder()
+	h.ServeHTTP(sRec, sReq)
+	if sRec.Code != http.StatusOK || !strings.Contains(sRec.Header().Get("Content-Type"), "text/event-stream") ||
+		sRec.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("unexpected /api/stream/metrics response: %d headers=%v", sRec.Code, sRec.Header())
 	}
 }
