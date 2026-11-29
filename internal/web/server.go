@@ -207,6 +207,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/services/{name}/api-keys", s.requireAuthAPI(http.HandlerFunc(s.handleServiceAPIKeysList)))
 	mux.Handle("GET /api/services/{name}/settings", s.requireAuthAPI(http.HandlerFunc(s.handleServiceSettingsGet)))
 	mux.Handle("GET /api/services/{name}/artifacts", s.requireAuthAPI(http.HandlerFunc(s.handleServiceArtifactsList)))
+	mux.Handle("GET /api/services/{name}/tracks", s.requireAuthAPI(http.HandlerFunc(s.handleServiceTracksList)))
 	mux.Handle("GET /api/audit", s.requireAuthAPI(http.HandlerFunc(s.handleAPIAudit)))
 
 	// Authenticated Mutating APIs (CrossOriginProtection + CSRF token + Audit Log)
@@ -223,6 +224,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /api/services/{name}/api-keys/{id}", s.requireAuthWrite(http.HandlerFunc(s.handleServiceAPIKeyDelete)))
 	mux.Handle("PATCH /api/services/{name}/settings", s.requireAuthWrite(http.HandlerFunc(s.handleServiceSettingsPatch)))
 	mux.Handle("DELETE /api/services/{name}/artifacts/{id}", s.requireAuthWrite(http.HandlerFunc(s.handleServiceArtifactDelete)))
+	mux.Handle("POST /api/services/{name}/tracks", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTrackCreate)))
+	mux.Handle("PATCH /api/services/{name}/tracks/{id}", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTrackPatch)))
+	mux.Handle("POST /api/services/{name}/tracks/reorder", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTracksReorder)))
+	mux.Handle("POST /api/services/{name}/tracks/{id}/reanalyze", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTrackReanalyze)))
+	mux.Handle("DELETE /api/services/{name}/tracks/{id}", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTrackDelete)))
 
 	return mux
 }
@@ -976,6 +982,10 @@ func (s *Server) handleServiceArtifactsList(w http.ResponseWriter, r *http.Reque
 	s.proxyServiceRead(w, r, "/admin/v1/artifacts", r.URL.Query())
 }
 
+func (s *Server) handleServiceTracksList(w http.ResponseWriter, r *http.Request) {
+	s.proxyServiceRead(w, r, "/admin/v1/tracks", nil)
+}
+
 func (s *Server) proxyServiceRead(w http.ResponseWriter, r *http.Request, relPath string, q url.Values) {
 	svc, err := clients.ValidateServiceName(r.PathValue("name"))
 	if err != nil {
@@ -1502,6 +1512,129 @@ func (s *Server) handleServiceArtifactDelete(w http.ResponseWriter, r *http.Requ
 	if status >= 200 && status < 300 {
 		p, _ := auth.PrincipalFromContext(r.Context())
 		s.recordAudit(r.Context(), p, r, "artifact_delete", svc, id, nil)
+	}
+	writeRawJSON(w, status, raw)
+}
+
+func (s *Server) handleServiceTrackCreate(w http.ResponseWriter, r *http.Request) {
+	svc, err := clients.ValidateServiceName(r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid service name"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil || !json.Valid(body) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	raw, status, err := s.services.Proxy(r.Context(), svc, http.MethodPost, "/admin/v1/tracks", nil, body)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if status >= 200 && status < 300 {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		s.recordAudit(r.Context(), p, r, "track_create", svc, "", json.RawMessage(body))
+	}
+	writeRawJSON(w, status, raw)
+}
+
+func (s *Server) handleServiceTrackPatch(w http.ResponseWriter, r *http.Request) {
+	svc, err := clients.ValidateServiceName(r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid service name"})
+		return
+	}
+	id, err := clients.ValidateResourceID(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid track id"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil || !json.Valid(body) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	raw, status, err := s.services.Proxy(r.Context(), svc, http.MethodPatch, "/admin/v1/tracks/"+url.PathEscape(id), nil, body)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if status >= 200 && status < 300 {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		s.recordAudit(r.Context(), p, r, "track_update", svc, id, json.RawMessage(body))
+	}
+	writeRawJSON(w, status, raw)
+}
+
+func (s *Server) handleServiceTracksReorder(w http.ResponseWriter, r *http.Request) {
+	svc, err := clients.ValidateServiceName(r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid service name"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil || !json.Valid(body) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	raw, status, err := s.services.Proxy(r.Context(), svc, http.MethodPost, "/admin/v1/tracks/reorder", nil, body)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if status >= 200 && status < 300 {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		s.recordAudit(r.Context(), p, r, "track_reorder", svc, "", json.RawMessage(body))
+	}
+	writeRawJSON(w, status, raw)
+}
+
+func (s *Server) handleServiceTrackReanalyze(w http.ResponseWriter, r *http.Request) {
+	svc, err := clients.ValidateServiceName(r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid service name"})
+		return
+	}
+	id, err := clients.ValidateResourceID(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid track id"})
+		return
+	}
+	raw, status, err := s.services.Proxy(r.Context(), svc, http.MethodPost, "/admin/v1/tracks/"+url.PathEscape(id)+"/reanalyze", nil, nil)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if status >= 200 && status < 300 {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		s.recordAudit(r.Context(), p, r, "track_reanalyze", svc, id, nil)
+	}
+	writeRawJSON(w, status, raw)
+}
+
+func (s *Server) handleServiceTrackDelete(w http.ResponseWriter, r *http.Request) {
+	svc, err := clients.ValidateServiceName(r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid service name"})
+		return
+	}
+	id, err := clients.ValidateResourceID(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid track id"})
+		return
+	}
+	raw, status, err := s.services.Proxy(r.Context(), svc, http.MethodDelete, "/admin/v1/tracks/"+url.PathEscape(id), nil, nil)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if status >= 200 && status < 300 {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		s.recordAudit(r.Context(), p, r, "track_delete", svc, id, nil)
 	}
 	writeRawJSON(w, status, raw)
 }

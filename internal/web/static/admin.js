@@ -2663,6 +2663,7 @@
       case "api_keys": return "API Keys";
       case "settings": return "Settings";
       case "artifacts": return "Artifacts";
+      case "playlist": return "Playlist";
       case "classify": return "Classify";
       default: return String(cap || "").replace(/_/g, " ").toUpperCase();
     }
@@ -3666,6 +3667,7 @@
         else if (cap === "api_keys") await renderAPIKeysTab(pane, isStale);
         else if (cap === "settings") await renderSettingsTab(pane, manifest.settings_schema || [], isStale);
         else if (cap === "artifacts") await renderArtifactsTab(pane, "", isStale, true);
+        else if (cap === "playlist") await renderPlaylistTab(pane, isStale);
         else if (cap === "classify") {
           if (isStale()) return;
           clear(pane);
@@ -4149,6 +4151,215 @@
       wrap.appendChild(tbl);
       container.appendChild(wrap);
     }
+
+    async function renderPlaylistTab(container, isStale) {
+      const data = await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks");
+      if (isStale()) return;
+      clear(container);
+
+      const tracks = (data && Array.isArray(data.tracks)) ? data.tracks : [];
+      const reload = () => {
+        if (!container.classList.contains("active")) return;
+        const seq = bumpPaneSeq(container);
+        renderPlaylistTab(container, () => isPaneStale(container, seq)).catch((e) => showToast(e.message, true));
+      };
+
+      // Add YouTube track bar
+      const header = el("div", "card-body border-bottom py-3");
+      const form = el("form", "row g-2 align-items-center");
+      const urlCol = el("div", "col-md-7");
+      const urlInput = el("input", "form-control form-control-sm");
+      urlInput.type = "url";
+      urlInput.required = true;
+      urlInput.placeholder = "https://www.youtube.com/watch?v=... (Official Audio / Topic preferred)";
+      urlCol.appendChild(urlInput);
+
+      const btnCol = el("div", "col-auto d-flex gap-2");
+      const addBtn = el("button", "btn btn-sm btn-primary", "Add Track");
+      addBtn.type = "submit";
+      const refreshBtn = el("button", "btn btn-sm btn-outline-secondary", "Refresh");
+      refreshBtn.type = "button";
+      refreshBtn.addEventListener("click", reload);
+      btnCol.append(addBtn, refreshBtn);
+
+      const countCol = el("div", "col-auto ms-auto text-secondary small tabular-nums", tracks.length + " tracks");
+      form.append(urlCol, btnCol, countCol);
+
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const urlVal = urlInput.value.trim();
+        if (!urlVal) return;
+        addBtn.disabled = true;
+        try {
+          await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks", {
+            method: "POST",
+            body: JSON.stringify({ url: urlVal }),
+          });
+          urlInput.value = "";
+          showToast("Track queued for analysis");
+          reload();
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          addBtn.disabled = false;
+        }
+      });
+
+      header.appendChild(form);
+      container.appendChild(header);
+
+      const wrap = el("div", "table-responsive");
+      const tbl = el("table", "table table-vcenter card-table table-striped");
+      const thead = el("thead");
+      const htr = el("tr");
+      ["#", "Track", "Status", "Visualizer", "Lyrics / Sync", "Actions"].forEach((h) => htr.appendChild(el("th", "", h)));
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+
+      const tbody = el("tbody");
+      if (tracks.length === 0) {
+        tbody.appendChild(makeEmptyRow(6, "No tracks in playlist", "Paste a YouTube URL above to add the first track."));
+      } else {
+        tracks.forEach((t, idx) => {
+          const tr = el("tr");
+          tr.appendChild(el("td", "text-secondary tabular-nums", String(idx + 1)));
+
+          const infoTd = el("td");
+          infoTd.appendChild(el("div", "fw-medium", t.title || t.youtube_id));
+          infoTd.appendChild(el("div", "text-secondary small", (t.artist || "Unknown") + " · " + t.youtube_id + (t.bpm ? " · " + Math.round(t.bpm) + " BPM" : "")));
+          if (t.error_message) {
+            infoTd.appendChild(el("div", "text-danger small mt-1", t.error_message));
+          }
+          tr.appendChild(infoTd);
+
+          const stTd = el("td");
+          const stCls = t.status === "ready" ? "badge bg-green-lt" : t.status === "failed" ? "badge bg-red-lt" : "badge bg-yellow-lt";
+          stTd.appendChild(el("span", stCls, t.status || "pending"));
+          if (t.lyrics_sync_status === "needs_review") {
+            const warn = el("span", "badge bg-orange-lt ms-1", "Sync Review");
+            warn.title = "YouTube duration differs from LRCLIB — verify lyrics offset";
+            stTd.appendChild(warn);
+          }
+          tr.appendChild(stTd);
+
+          const vizTd = el("td");
+          const vizSelect = el("select", "form-select form-select-sm");
+          ["orb", "drums", "beat", "wave", "spectrum"].forEach((m) => {
+            const opt = el("option", "", m);
+            opt.value = m;
+            if (m === t.visualizer_mode) opt.selected = true;
+            vizSelect.appendChild(opt);
+          });
+          vizSelect.addEventListener("change", async () => {
+            try {
+              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id), {
+                method: "PATCH",
+                body: JSON.stringify({ visualizer_mode: vizSelect.value }),
+              });
+              showToast("Updated visualizer mode");
+            } catch (err) {
+              showToast(err.message, true);
+              reload();
+            }
+          });
+          vizTd.appendChild(vizSelect);
+          tr.appendChild(vizTd);
+
+          const lyrTd = el("td", "small");
+          const offSec = ((Number(t.lyrics_offset_ms) || 0) / 1000).toFixed(1);
+          lyrTd.appendChild(el("div", "", (t.lyrics_type || "none") + " (" + (offSec >= 0 ? "+" : "") + offSec + "s)"));
+          const offBtn = el("button", "btn btn-sm btn-ghost-secondary mt-1", "Offset");
+          offBtn.type = "button";
+          offBtn.addEventListener("click", async () => {
+            const raw = window.prompt("Lyrics offset in ms (e.g. -500 or 1200):", String(t.lyrics_offset_ms || 0));
+            if (raw === null) return;
+            const ms = parseInt(raw, 10);
+            if (!Number.isFinite(ms)) return;
+            try {
+              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id), {
+                method: "PATCH",
+                body: JSON.stringify({ lyrics_offset_ms: ms, lyrics_sync_status: "aligned" }),
+              });
+              showToast("Saved lyrics offset");
+              reload();
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          });
+          lyrTd.appendChild(offBtn);
+          tr.appendChild(lyrTd);
+
+          const actTd = el("td", "text-nowrap");
+          const group = el("div", "btn-list flex-nowrap");
+
+          const move = async (delta) => {
+            const target = idx + delta;
+            if (target < 0 || target >= tracks.length) return;
+            const ids = tracks.map((x) => x.id);
+            const tmp = ids[idx];
+            ids[idx] = ids[target];
+            ids[target] = tmp;
+            try {
+              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/reorder", {
+                method: "POST",
+                body: JSON.stringify({ track_ids: ids }),
+              });
+              reload();
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          };
+
+          const upBtn = el("button", "btn btn-sm btn-outline-secondary", "↑");
+          upBtn.type = "button";
+          upBtn.disabled = idx === 0;
+          upBtn.addEventListener("click", () => move(-1));
+
+          const dnBtn = el("button", "btn btn-sm btn-outline-secondary", "↓");
+          dnBtn.type = "button";
+          dnBtn.disabled = idx === tracks.length - 1;
+          dnBtn.addEventListener("click", () => move(1));
+
+          const reBtn = el("button", "btn btn-sm btn-outline-primary", "Reanalyze");
+          reBtn.type = "button";
+          reBtn.addEventListener("click", async () => {
+            reBtn.disabled = true;
+            try {
+              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id) + "/reanalyze", { method: "POST" });
+              showToast("Reanalysis queued");
+              reload();
+            } catch (err) {
+              showToast(err.message, true);
+              reBtn.disabled = false;
+            }
+          });
+
+          const delBtn = el("button", "btn btn-sm btn-outline-danger", "Delete");
+          delBtn.type = "button";
+          delBtn.addEventListener("click", async () => {
+            if (!window.confirm("Delete track \"" + (t.title || t.id) + "\"?")) return;
+            delBtn.disabled = true;
+            try {
+              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id), { method: "DELETE" });
+              showToast("Deleted track");
+              reload();
+            } catch (err) {
+              showToast(err.message, true);
+              delBtn.disabled = false;
+            }
+          });
+
+          group.append(upBtn, dnBtn, reBtn, delBtn);
+          actTd.appendChild(group);
+          tr.appendChild(actTd);
+          tbody.appendChild(tr);
+        });
+      }
+
+      tbl.appendChild(tbody);
+      wrap.appendChild(tbl);
+      container.appendChild(wrap);
+    }
   }
 
   // ==================== AUDIT LOG PAGE ====================
@@ -4158,6 +4369,7 @@
       case "user.approve":
       case "invite.create":
       case "api_key.create":
+      case "track_create":
         return "badge bg-green-lt";
       case "user_deny":
       case "user.deny":
@@ -4165,11 +4377,15 @@
       case "invite.delete":
       case "api_key.delete":
       case "artifact_delete":
+      case "track_delete":
         return "badge bg-red-lt";
       case "settings_update":
       case "user.status_update":
       case "user.sessions_revoke":
       case "api_key.revoke":
+      case "track_update":
+      case "track_reorder":
+      case "track_reanalyze":
         return "badge bg-yellow-lt";
       case "login":
         return "badge bg-azure-lt";
