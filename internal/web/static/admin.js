@@ -2664,6 +2664,7 @@
       case "settings": return "Settings";
       case "artifacts": return "Artifacts";
       case "playlist": return "Playlist";
+      case "playlist_sync": return "Sync";
       case "classify": return "Classify";
       default: return String(cap || "").replace(/_/g, " ").toUpperCase();
     }
@@ -3635,7 +3636,14 @@
       sub.textContent = "Service v" + (manifest.version || "1") + " · capabilities: " + (manifest.capabilities || []).join(", ");
     }
 
-    const caps = Array.isArray(manifest.capabilities) ? manifest.capabilities : [];
+    const rawCaps = Array.isArray(manifest.capabilities) ? manifest.capabilities : [];
+    const caps = [];
+    rawCaps.forEach((c) => {
+      caps.push(c);
+      if (c === "playlist" && !rawCaps.includes("playlist_sync")) {
+        caps.push("playlist_sync");
+      }
+    });
     if (caps.length === 0) {
       clear(panelEl);
       const emptyPane = el("div", "tab-pane active show card-body text-secondary", "This service exposes no interactive capabilities.");
@@ -3645,6 +3653,36 @@
     }
 
     const paneSeqs = new WeakMap();
+    const syncStudio = {
+      trackId: null,
+      player: null,
+      pollTimer: null,
+      tabBtn: null,
+      tabPane: null,
+    };
+
+    function cleanupSyncStudio() {
+      if (syncStudio.pollTimer) {
+        clearInterval(syncStudio.pollTimer);
+        syncStudio.pollTimer = null;
+      }
+      if (syncStudio.player) {
+        try {
+          if (typeof syncStudio.player.destroy === "function") syncStudio.player.destroy();
+        } catch {}
+        syncStudio.player = null;
+      }
+    }
+
+    function openSyncTab(trackId) {
+      syncStudio.trackId = trackId || null;
+      if (!syncStudio.tabBtn) return;
+      if (bs && bs.Tab) {
+        bs.Tab.getOrCreateInstance(syncStudio.tabBtn).show();
+      } else {
+        syncStudio.tabBtn.click();
+      }
+    }
 
     function bumpPaneSeq(pane) {
       const next = (paneSeqs.get(pane) || 0) + 1;
@@ -3657,6 +3695,9 @@
     }
 
     async function loadTab(cap, pane) {
+      if (cap !== "playlist_sync") {
+        cleanupSyncStudio();
+      }
       const seq = bumpPaneSeq(pane);
       const isStale = () => isPaneStale(pane, seq);
       clear(pane);
@@ -3668,6 +3709,7 @@
         else if (cap === "settings") await renderSettingsTab(pane, manifest.settings_schema || [], isStale);
         else if (cap === "artifacts") await renderArtifactsTab(pane, "", isStale, true);
         else if (cap === "playlist") await renderPlaylistTab(pane, isStale);
+        else if (cap === "playlist_sync") await renderPlaylistSyncTab(pane, isStale);
         else if (cap === "classify") {
           if (isStale()) return;
           clear(pane);
@@ -3722,6 +3764,10 @@
       pane.setAttribute("aria-labelledby", tabId);
       panelEl.appendChild(pane);
       if (isFirst) firstPane = pane;
+      if (cap === "playlist_sync") {
+        syncStudio.tabBtn = btn;
+        syncStudio.tabPane = pane;
+      }
 
       btn.addEventListener("shown.bs.tab", () => {
         loadTab(cap, pane);
@@ -4269,8 +4315,9 @@
           const currentOffsetMs = Number(t.lyrics_offset_ms) || 0;
           const offSec = (currentOffsetMs / 1000).toFixed(1);
           lyrTd.appendChild(el("div", "", (t.lyrics_type || "none") + " (" + (currentOffsetMs >= 0 ? "+" : "") + offSec + "s)"));
-          const syncBtn = el("button", "btn btn-sm btn-ghost-secondary mt-1", "Sync");
+          const syncBtn = el("button", "btn btn-sm btn-ghost-primary mt-1", "Sync");
           syncBtn.type = "button";
+          syncBtn.addEventListener("click", () => openSyncTab(t.id));
           lyrTd.appendChild(syncBtn);
           tr.appendChild(lyrTd);
 
@@ -4312,20 +4359,6 @@
           const bdBtn = el("button", "btn btn-sm btn-outline-secondary", candidates.length > 0 ? "Backdrop (" + candidates.length + ")" : "Backdrop");
           bdBtn.type = "button";
 
-          const reBtn = el("button", "btn btn-sm btn-outline-primary", "Reanalyze");
-          reBtn.type = "button";
-          reBtn.addEventListener("click", async () => {
-            reBtn.disabled = true;
-            try {
-              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id) + "/reanalyze", { method: "POST" });
-              showToast("Reanalysis queued");
-              reload();
-            } catch (err) {
-              showToast(err.message, true);
-              reBtn.disabled = false;
-            }
-          });
-
           const delBtn = el("button", "btn btn-sm btn-outline-danger", "Delete");
           delBtn.type = "button";
           delBtn.addEventListener("click", async () => {
@@ -4341,7 +4374,7 @@
             }
           });
 
-          group.append(upBtn, dnBtn, editBtn, bdBtn, reBtn, delBtn);
+          group.append(upBtn, dnBtn, editBtn, bdBtn, delBtn);
           actTd.appendChild(group);
           tr.appendChild(actTd);
           tbody.appendChild(tr);
@@ -4410,150 +4443,17 @@
           editTr.appendChild(editTd);
           tbody.appendChild(editTr);
 
-          // Collapsible inline Sync helper row
-          const syncTr = el("tr", "d-none");
-          const syncTd = el("td");
-          syncTd.colSpan = 6;
-          const syncWrap = el("div", "py-2 d-flex flex-column gap-2");
-
-          const saveOffset = async (ms) => {
-            const rounded = Math.round(ms);
-            try {
-              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id), {
-                method: "PATCH",
-                body: JSON.stringify({ lyrics_offset_ms: rounded, lyrics_sync_status: "aligned" }),
-              });
-              showToast("Saved lyrics offset (" + (rounded >= 0 ? "+" : "") + rounded + "ms)");
-              reload();
-            } catch (err) {
-              showToast(err.message, true);
-            }
-          };
-
-          const nudgeRow = el("div", "d-flex flex-wrap align-items-center gap-2");
-          nudgeRow.appendChild(el("span", "small text-secondary fw-medium", "Fine-tune offset (" + (currentOffsetMs >= 0 ? "+" : "") + currentOffsetMs + "ms):"));
-          [
-            { label: "-1.0s", delta: -1000 },
-            { label: "-0.5s", delta: -500 },
-            { label: "-0.1s", delta: -100 },
-            { label: "+0.1s", delta: 100 },
-            { label: "+0.5s", delta: 500 },
-            { label: "+1.0s", delta: 1000 },
-          ].forEach((n) => {
-            const nb = el("button", "btn btn-sm btn-outline-secondary", n.label);
-            nb.type = "button";
-            nb.addEventListener("click", () => saveOffset(currentOffsetMs + n.delta));
-            nudgeRow.appendChild(nb);
-          });
-
-          const directForm = el("form", "d-inline-flex align-items-center gap-1 ms-md-2");
-          const directInp = el("input", "form-control form-control-sm");
-          directInp.type = "number";
-          directInp.step = "50";
-          directInp.value = String(currentOffsetMs);
-          directInp.placeholder = "ms";
-          const directBtn = el("button", "btn btn-sm btn-primary", "Set ms");
-          directBtn.type = "submit";
-          directForm.append(directInp, directBtn);
-          directForm.addEventListener("submit", (ev) => {
-            ev.preventDefault();
-            const val = parseInt(directInp.value, 10);
-            if (Number.isFinite(val)) saveOffset(val);
-          });
-          nudgeRow.appendChild(directForm);
-
-          if (t.youtube_id) {
-            const ytLink = el("a", "btn btn-sm btn-ghost-secondary ms-auto", "Open on YouTube ↗");
-            ytLink.href = "https://www.youtube.com/watch?v=" + encodeURIComponent(t.youtube_id);
-            ytLink.target = "_blank";
-            ytLink.rel = "noopener noreferrer";
-            nudgeRow.appendChild(ytLink);
-          }
-          syncWrap.appendChild(nudgeRow);
-
-          // Parse LRC lines for anchor calculator
-          const lrcLines = [];
-          if (typeof t.lyrics_lrc === "string" && t.lyrics_lrc) {
-            const re = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)/;
-            t.lyrics_lrc.split(/\r?\n/).forEach((line) => {
-              if (lrcLines.length >= 12) return;
-              const m = re.exec(line.trim());
-              if (!m) return;
-              const txt = (m[4] || "").trim();
-              if (!txt) return;
-              const min = parseInt(m[1], 10);
-              const sec = parseInt(m[2], 10);
-              const frac = m[3] ? parseInt(m[3].padEnd(3, "0"), 10) : 0;
-              const ms = (min * 60 + sec) * 1000 + frac;
-              const disp = min + ":" + String(sec).padStart(2, "0") + "." + String(Math.floor(frac / 100));
-              lrcLines.push({ ms, label: "[" + disp + "] " + txt.slice(0, 48) });
-            });
-          }
-
-          if (lrcLines.length > 0) {
-            const calcForm = el("form", "row g-2 align-items-end");
-            const lineCol = el("div", "col-md-6");
-            lineCol.appendChild(el("label", "form-label form-label-sm mb-1", "1. Pick an anchor lyric line (LRC time)"));
-            const lineSel = el("select", "form-select form-select-sm");
-            lrcLines.forEach((ln) => {
-              const o = el("option", "", ln.label);
-              o.value = String(ln.ms);
-              lineSel.appendChild(o);
-            });
-            lineCol.appendChild(lineSel);
-
-            const actualCol = el("div", "col-md-4");
-            actualCol.appendChild(el("label", "form-label form-label-sm mb-1", "2. Actual YouTube time (mm:ss.s or sec)"));
-            const actualInp = el("input", "form-control form-control-sm");
-            actualInp.type = "text";
-            actualInp.placeholder = "e.g. 0:19.4 or 19.4";
-            actualCol.appendChild(actualInp);
-
-            const calcBtnCol = el("div", "col-md-2");
-            const calcBtn = el("button", "btn btn-sm btn-primary w-100", "Calc & Save");
-            calcBtn.type = "submit";
-            calcBtnCol.appendChild(calcBtn);
-
-            calcForm.append(lineCol, actualCol, calcBtnCol);
-            calcForm.addEventListener("submit", (ev) => {
-              ev.preventDefault();
-              const raw = actualInp.value.trim();
-              if (!raw) return;
-              let actualMs = NaN;
-              if (raw.includes(":")) {
-                const parts = raw.split(":");
-                const m = parseFloat(parts[0]);
-                const s = parseFloat(parts[1]);
-                if (Number.isFinite(m) && Number.isFinite(s)) actualMs = (m * 60 + s) * 1000;
-              } else {
-                const s = parseFloat(raw);
-                if (Number.isFinite(s)) actualMs = s * 1000;
-              }
-              if (!Number.isFinite(actualMs)) {
-                showToast("Enter time as mm:ss.s or seconds", true);
-                return;
-              }
-              const lrcMs = parseInt(lineSel.value, 10) || 0;
-              saveOffset(actualMs - lrcMs);
-            });
-            syncWrap.appendChild(calcForm);
-          }
-
-          syncTd.appendChild(syncWrap);
-          syncTr.appendChild(syncTd);
-          tbody.appendChild(syncTr);
-
           // Collapsible inline Backdrop Candidate Picker row
           const backdropTr = el("tr", "d-none");
           const backdropTd = el("td");
           backdropTd.colSpan = 6;
           const bdWrap = el("div", "py-2");
           if (candidates.length === 0) {
-            bdWrap.appendChild(el("div", "small text-secondary", "No backdrop candidates stored yet. Click Reanalyze to fetch candidates."));
+            bdWrap.appendChild(el("div", "small text-secondary", "No backdrop candidates stored for this track."));
           } else {
             const hasFullUrls = candidates.some((c) => Boolean(c && c.full_url));
             if (!hasFullUrls) {
-              bdWrap.appendChild(el("div", "small text-warning mb-2", "These candidates were fetched before direct switching was added. Click Reanalyze once to enable switching."));
+              bdWrap.appendChild(el("div", "small text-secondary mb-2", "Older track candidates do not include full-resolution URLs."));
             }
             const grid = el("div", "backdrop-grid");
             const cardBtns = [];
@@ -4597,20 +4497,12 @@
           // Toggle handlers (mutually exclusive per track row)
           editBtn.addEventListener("click", () => {
             const wasHidden = editTr.classList.contains("d-none");
-            syncTr.classList.add("d-none");
             backdropTr.classList.add("d-none");
             editTr.classList.toggle("d-none", !wasHidden);
-          });
-          syncBtn.addEventListener("click", () => {
-            const wasHidden = syncTr.classList.contains("d-none");
-            editTr.classList.add("d-none");
-            backdropTr.classList.add("d-none");
-            syncTr.classList.toggle("d-none", !wasHidden);
           });
           bdBtn.addEventListener("click", () => {
             const wasHidden = backdropTr.classList.contains("d-none");
             editTr.classList.add("d-none");
-            syncTr.classList.add("d-none");
             backdropTr.classList.toggle("d-none", !wasHidden);
           });
         });
@@ -4619,6 +4511,315 @@
       tbl.appendChild(tbody);
       wrap.appendChild(tbl);
       container.appendChild(wrap);
+    }
+
+    function ensureYouTubeAPI() {
+      return new Promise((resolve) => {
+        if (window.YT && window.YT.Player) {
+          resolve(window.YT);
+          return;
+        }
+        const prevReady = window.onYouTubeIframeAPIReady;
+        window.onYouTubeIframeAPIReady = () => {
+          if (typeof prevReady === "function") {
+            try { prevReady(); } catch {}
+          }
+          resolve(window.YT);
+        };
+        if (!document.getElementById("yt-iframe-api-script")) {
+          const s = document.createElement("script");
+          s.id = "yt-iframe-api-script";
+          s.src = "https://www.youtube.com/iframe_api";
+          document.head.appendChild(s);
+        }
+      });
+    }
+
+    function parseLrcAll(lrc) {
+      const out = [];
+      if (typeof lrc !== "string" || !lrc) return out;
+      const re = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)/;
+      lrc.split(/\r?\n/).forEach((line) => {
+        const m = re.exec(line.trim());
+        if (!m) return;
+        const text = (m[4] || "").trim();
+        if (!text) return;
+        const min = parseInt(m[1], 10);
+        const sec = parseInt(m[2], 10);
+        const frac = m[3] ? parseInt(m[3].padEnd(3, "0"), 10) : 0;
+        out.push({ ms: (min * 60 + sec) * 1000 + frac, text });
+      });
+      out.sort((a, b) => a.ms - b.ms);
+      return out;
+    }
+
+    function fmtSyncMs(ms) {
+      const neg = ms < 0;
+      const abs = Math.abs(Math.round(ms));
+      const totalSec = Math.floor(abs / 1000);
+      const min = Math.floor(totalSec / 60);
+      const sec = totalSec % 60;
+      const tenth = Math.floor((abs % 1000) / 100);
+      return (neg ? "-" : "") + min + ":" + String(sec).padStart(2, "0") + "." + tenth;
+    }
+
+    async function renderPlaylistSyncTab(container, isStale) {
+      cleanupSyncStudio();
+      const data = await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks");
+      if (isStale && isStale()) return;
+      clear(container);
+
+      const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+      const body = el("div", "card-body");
+
+      if (tracks.length === 0) {
+        body.appendChild(el("div", "text-secondary", "No tracks in playlist yet. Add a track in the Playlist tab first."));
+        container.appendChild(body);
+        return;
+      }
+
+      let selected = tracks.find((t) => t.id === syncStudio.trackId)
+        || tracks.find((t) => t.lyrics_type === "synced")
+        || tracks[0];
+      syncStudio.trackId = selected.id;
+
+      // Top bar: Track selector + Save/Reset
+      const topBar = el("div", "d-flex flex-wrap align-items-center justify-content-between gap-2 pb-3 mb-3 border-bottom");
+
+      const selGroup = el("div", "d-flex align-items-center gap-2 flex-grow-1");
+      selGroup.appendChild(el("label", "form-label mb-0 text-nowrap", "Track"));
+      const trackSel = el("select", "form-select form-select-sm");
+      tracks.forEach((t) => {
+        const opt = el("option", "", (t.title || t.youtube_id) + (t.artist ? " — " + t.artist : "") + " (" + (t.lyrics_type || "none") + ")");
+        opt.value = t.id;
+        if (t.id === selected.id) opt.selected = true;
+        trackSel.appendChild(opt);
+      });
+      trackSel.addEventListener("change", () => {
+        syncStudio.trackId = trackSel.value;
+        const seq = bumpPaneSeq(container);
+        renderPlaylistSyncTab(container, () => isPaneStale(container, seq)).catch((e) => showToast(e.message, true));
+      });
+      selGroup.appendChild(trackSel);
+
+      const actionGroup = el("div", "d-flex align-items-center gap-2");
+      const dirtyBadge = el("span", "badge bg-yellow-lt d-none", "Unsaved");
+      const resetBtn = el("button", "btn btn-sm btn-outline-secondary", "Reset");
+      resetBtn.type = "button";
+      const saveBtn = el("button", "btn btn-sm btn-primary", "Save Offset");
+      saveBtn.type = "button";
+      actionGroup.append(dirtyBadge, resetBtn, saveBtn);
+
+      topBar.append(selGroup, actionGroup);
+      body.appendChild(topBar);
+
+      // State for current track
+      let savedOffsetMs = Number(selected.lyrics_offset_ms) || 0;
+      let draftOffsetMs = savedOffsetMs;
+      let currentYtMs = 0;
+      let lastActiveIdx = -1;
+
+      const lines = parseLrcAll(selected.lyrics_lrc);
+
+      // 2-column studio layout
+      const gridRow = el("div", "row g-3");
+
+      // Left column: YouTube Player + live readout + nudge controls
+      const leftCol = el("div", "col-lg-5 d-flex flex-column gap-3");
+
+      const playerWrap = el("div", "sync-player-wrap");
+      const playerMount = el("div");
+      const playerMountId = "yt-sync-player-" + Date.now();
+      playerMount.id = playerMountId;
+      playerWrap.appendChild(playerMount);
+      leftCol.appendChild(playerWrap);
+
+      // Readout boxes
+      const readoutGrid = el("div", "sync-readout-grid");
+      const ytBox = el("div", "sync-readout-box");
+      ytBox.appendChild(el("div", "sync-readout-label", "YouTube"));
+      const ytVal = el("div", "sync-readout-val tabular-nums", "0:00.0");
+      ytBox.appendChild(ytVal);
+
+      const lrcBox = el("div", "sync-readout-box");
+      lrcBox.appendChild(el("div", "sync-readout-label", "Synced LRC"));
+      const lrcVal = el("div", "sync-readout-val tabular-nums", "0:00.0");
+      lrcBox.appendChild(lrcVal);
+
+      const offBox = el("div", "sync-readout-box");
+      offBox.appendChild(el("div", "sync-readout-label", "Offset"));
+      const offVal = el("div", "sync-readout-val tabular-nums", (draftOffsetMs >= 0 ? "+" : "") + (draftOffsetMs / 1000).toFixed(2) + "s");
+      offBox.appendChild(offVal);
+
+      readoutGrid.append(ytBox, lrcBox, offBox);
+      leftCol.appendChild(readoutGrid);
+
+      // Fine-tune nudges
+      const nudgeCard = el("div", "d-flex flex-column gap-2");
+      nudgeCard.appendChild(el("div", "small text-secondary fw-medium", "Fine-tune offset (live preview)"));
+      const nudgeRow = el("div", "d-flex flex-wrap gap-1");
+      const directForm = el("form", "d-flex align-items-center gap-2 mt-1");
+      const directInp = el("input", "form-control form-control-sm tabular-nums");
+      directInp.type = "number";
+      directInp.step = "50";
+      directInp.value = String(draftOffsetMs);
+      const directBtn = el("button", "btn btn-sm btn-outline-primary text-nowrap", "Apply ms");
+      directBtn.type = "submit";
+      directForm.append(directInp, directBtn);
+
+      const rowEls = [];
+
+      function updateReadoutAndHighlight(forceScroll) {
+        ytVal.textContent = fmtSyncMs(currentYtMs);
+        const syncedMs = currentYtMs - draftOffsetMs;
+        lrcVal.textContent = fmtSyncMs(syncedMs);
+        offVal.textContent = (draftOffsetMs >= 0 ? "+" : "") + (draftOffsetMs / 1000).toFixed(2) + "s";
+        directInp.value = String(draftOffsetMs);
+        dirtyBadge.classList.toggle("d-none", draftOffsetMs === savedOffsetMs);
+
+        if (lines.length === 0) return;
+        let activeIdx = -1;
+        for (let i = 0; i < lines.length; i += 1) {
+          if (lines[i].ms <= syncedMs) activeIdx = i;
+          else break;
+        }
+        if (activeIdx !== lastActiveIdx || forceScroll) {
+          if (lastActiveIdx >= 0 && rowEls[lastActiveIdx]) {
+            rowEls[lastActiveIdx].classList.remove("is-active");
+          }
+          if (activeIdx >= 0 && rowEls[activeIdx]) {
+            rowEls[activeIdx].classList.add("is-active");
+            rowEls[activeIdx].scrollIntoView({ block: "center", behavior: "smooth" });
+          }
+          lastActiveIdx = activeIdx;
+        }
+      }
+
+      function setDraftOffset(nextMs) {
+        draftOffsetMs = Math.round(nextMs);
+        updateReadoutAndHighlight(true);
+      }
+
+      [
+        { label: "-1.0s", delta: -1000 },
+        { label: "-0.5s", delta: -500 },
+        { label: "-0.2s", delta: -200 },
+        { label: "-0.1s", delta: -100 },
+        { label: "+0.1s", delta: 100 },
+        { label: "+0.2s", delta: 200 },
+        { label: "+0.5s", delta: 500 },
+        { label: "+1.0s", delta: 1000 },
+      ].forEach((n) => {
+        const nb = el("button", "btn btn-sm btn-outline-secondary", n.label);
+        nb.type = "button";
+        nb.addEventListener("click", () => setDraftOffset(draftOffsetMs + n.delta));
+        nudgeRow.appendChild(nb);
+      });
+
+      directForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        const v = parseInt(directInp.value, 10);
+        if (Number.isFinite(v)) setDraftOffset(v);
+      });
+
+      nudgeCard.append(nudgeRow, directForm);
+      leftCol.appendChild(nudgeCard);
+
+      const hint = el("div", "small text-secondary", "Tip: 재생하면서 가사가 들리는 순간 오른쪽 해당 줄의 Sync here를 누르면 오프셋이 즉시 계산됩니다. 가사 텍스트를 클릭하면 그 위치로 이동합니다.");
+      leftCol.appendChild(hint);
+
+      // Right column: Live Synced Lyrics list
+      const rightCol = el("div", "col-lg-7");
+      if (lines.length === 0) {
+        rightCol.appendChild(el("div", "alert alert-info mb-0", "이 곡은 타임스탬프(LRC) 가사가 없습니다."));
+      } else {
+        const listEl = el("div", "sync-lyrics-list");
+        lines.forEach((ln) => {
+          const row = el("div", "sync-lyric-row");
+          const timeEl = el("span", "sync-lyric-time tabular-nums", fmtSyncMs(ln.ms));
+
+          const txtBtn = el("button", "sync-lyric-text", ln.text);
+          txtBtn.type = "button";
+          txtBtn.title = "Click to seek YouTube to this lyric line";
+          txtBtn.addEventListener("click", () => {
+            const targetSec = Math.max(0, (ln.ms + draftOffsetMs) / 1000);
+            if (syncStudio.player && typeof syncStudio.player.seekTo === "function") {
+              syncStudio.player.seekTo(targetSec, true);
+              if (typeof syncStudio.player.playVideo === "function") syncStudio.player.playVideo();
+            }
+          });
+
+          const snapBtn = el("button", "btn btn-sm btn-ghost-primary text-nowrap", "Sync here");
+          snapBtn.type = "button";
+          snapBtn.title = "Align this lyric line to the current YouTube playback time";
+          snapBtn.addEventListener("click", () => {
+            if (syncStudio.player && typeof syncStudio.player.getCurrentTime === "function") {
+              const nowMs = Math.round(syncStudio.player.getCurrentTime() * 1000);
+              currentYtMs = nowMs;
+              setDraftOffset(nowMs - ln.ms);
+              showToast("Aligned to " + fmtSyncMs(nowMs) + " (" + (draftOffsetMs >= 0 ? "+" : "") + draftOffsetMs + "ms)");
+            } else {
+              showToast("Start the video first to capture current time", true);
+            }
+          });
+
+          row.append(timeEl, txtBtn, snapBtn);
+          listEl.appendChild(row);
+          rowEls.push(row);
+        });
+        rightCol.appendChild(listEl);
+      }
+
+      gridRow.append(leftCol, rightCol);
+      body.appendChild(gridRow);
+      container.appendChild(body);
+
+      resetBtn.addEventListener("click", () => setDraftOffset(savedOffsetMs));
+      saveBtn.addEventListener("click", async () => {
+        saveBtn.disabled = true;
+        try {
+          await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(selected.id), {
+            method: "PATCH",
+            body: JSON.stringify({ lyrics_offset_ms: draftOffsetMs, lyrics_sync_status: "aligned" }),
+          });
+          savedOffsetMs = draftOffsetMs;
+          dirtyBadge.classList.add("d-none");
+          showToast("Saved lyrics offset (" + (savedOffsetMs >= 0 ? "+" : "") + savedOffsetMs + "ms)");
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+
+      updateReadoutAndHighlight(false);
+
+      // Initialize YouTube IFrame Player
+      if (selected.youtube_id) {
+        const YT = await ensureYouTubeAPI();
+        if (isStale && isStale()) return;
+        syncStudio.player = new YT.Player(playerMountId, {
+          videoId: selected.youtube_id,
+          playerVars: {
+            rel: 0,
+            modestbranding: 1,
+            playsinline: 1,
+          },
+        });
+        syncStudio.pollTimer = setInterval(() => {
+          if (isStale && isStale()) {
+            cleanupSyncStudio();
+            return;
+          }
+          if (syncStudio.player && typeof syncStudio.player.getCurrentTime === "function") {
+            const tSec = syncStudio.player.getCurrentTime();
+            if (Number.isFinite(tSec)) {
+              currentYtMs = Math.round(tSec * 1000);
+              updateReadoutAndHighlight(false);
+            }
+          }
+        }, 80);
+      }
     }
   }
 

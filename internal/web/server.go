@@ -34,7 +34,7 @@ import (
 var embeddedFS embed.FS
 
 const (
-	adminCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://th.wallhaven.cc https://cdn.pixabay.com https://pixabay.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+	adminCSP = "default-src 'none'; script-src 'self' https://www.youtube.com https://s.ytimg.com; style-src 'self'; img-src 'self' data: https://i.ytimg.com https://th.wallhaven.cc https://cdn.pixabay.com https://pixabay.com; frame-src https://www.youtube.com https://www.youtube-nocookie.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 	healthPingTimeout     = 1500 * time.Millisecond
 	maxMutationBody       = 32 << 10
