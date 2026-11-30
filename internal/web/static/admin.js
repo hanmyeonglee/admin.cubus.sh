@@ -4266,27 +4266,12 @@
           tr.appendChild(vizTd);
 
           const lyrTd = el("td", "small");
-          const offSec = ((Number(t.lyrics_offset_ms) || 0) / 1000).toFixed(1);
-          lyrTd.appendChild(el("div", "", (t.lyrics_type || "none") + " (" + (offSec >= 0 ? "+" : "") + offSec + "s)"));
-          const offBtn = el("button", "btn btn-sm btn-ghost-secondary mt-1", "Offset");
-          offBtn.type = "button";
-          offBtn.addEventListener("click", async () => {
-            const raw = window.prompt("Lyrics offset in ms (e.g. -500 or 1200):", String(t.lyrics_offset_ms || 0));
-            if (raw === null) return;
-            const ms = parseInt(raw, 10);
-            if (!Number.isFinite(ms)) return;
-            try {
-              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id), {
-                method: "PATCH",
-                body: JSON.stringify({ lyrics_offset_ms: ms, lyrics_sync_status: "aligned" }),
-              });
-              showToast("Saved lyrics offset");
-              reload();
-            } catch (err) {
-              showToast(err.message, true);
-            }
-          });
-          lyrTd.appendChild(offBtn);
+          const currentOffsetMs = Number(t.lyrics_offset_ms) || 0;
+          const offSec = (currentOffsetMs / 1000).toFixed(1);
+          lyrTd.appendChild(el("div", "", (t.lyrics_type || "none") + " (" + (currentOffsetMs >= 0 ? "+" : "") + offSec + "s)"));
+          const syncBtn = el("button", "btn btn-sm btn-ghost-secondary mt-1", "Sync");
+          syncBtn.type = "button";
+          lyrTd.appendChild(syncBtn);
           tr.appendChild(lyrTd);
 
           const actTd = el("td", "text-nowrap");
@@ -4323,6 +4308,10 @@
           const editBtn = el("button", "btn btn-sm btn-outline-secondary", "Edit");
           editBtn.type = "button";
 
+          const candidates = Array.isArray(t.backdrop_candidates) ? t.backdrop_candidates : [];
+          const bdBtn = el("button", "btn btn-sm btn-outline-secondary", candidates.length > 0 ? "Backdrop (" + candidates.length + ")" : "Backdrop");
+          bdBtn.type = "button";
+
           const reBtn = el("button", "btn btn-sm btn-outline-primary", "Reanalyze");
           reBtn.type = "button";
           reBtn.addEventListener("click", async () => {
@@ -4352,12 +4341,12 @@
             }
           });
 
-          group.append(upBtn, dnBtn, editBtn, reBtn, delBtn);
+          group.append(upBtn, dnBtn, editBtn, bdBtn, reBtn, delBtn);
           actTd.appendChild(group);
           tr.appendChild(actTd);
           tbody.appendChild(tr);
 
-          // Collapsible inline edit row for Title / Artist / Lyrics Type / Offset
+          // Collapsible inline edit row for Title / Artist / Lyrics Type
           const editTr = el("tr", "d-none");
           const editTd = el("td");
           editTd.colSpan = 6;
@@ -4417,10 +4406,213 @@
             }
           });
 
-          editBtn.addEventListener("click", () => editTr.classList.toggle("d-none"));
           editTd.appendChild(editForm);
           editTr.appendChild(editTd);
           tbody.appendChild(editTr);
+
+          // Collapsible inline Sync helper row
+          const syncTr = el("tr", "d-none");
+          const syncTd = el("td");
+          syncTd.colSpan = 6;
+          const syncWrap = el("div", "py-2 d-flex flex-column gap-2");
+
+          const saveOffset = async (ms) => {
+            const rounded = Math.round(ms);
+            try {
+              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id), {
+                method: "PATCH",
+                body: JSON.stringify({ lyrics_offset_ms: rounded, lyrics_sync_status: "aligned" }),
+              });
+              showToast("Saved lyrics offset (" + (rounded >= 0 ? "+" : "") + rounded + "ms)");
+              reload();
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          };
+
+          const nudgeRow = el("div", "d-flex flex-wrap align-items-center gap-2");
+          nudgeRow.appendChild(el("span", "small text-secondary fw-medium", "Fine-tune offset (" + (currentOffsetMs >= 0 ? "+" : "") + currentOffsetMs + "ms):"));
+          [
+            { label: "-1.0s", delta: -1000 },
+            { label: "-0.5s", delta: -500 },
+            { label: "-0.1s", delta: -100 },
+            { label: "+0.1s", delta: 100 },
+            { label: "+0.5s", delta: 500 },
+            { label: "+1.0s", delta: 1000 },
+          ].forEach((n) => {
+            const nb = el("button", "btn btn-sm btn-outline-secondary", n.label);
+            nb.type = "button";
+            nb.addEventListener("click", () => saveOffset(currentOffsetMs + n.delta));
+            nudgeRow.appendChild(nb);
+          });
+
+          const directForm = el("form", "d-inline-flex align-items-center gap-1 ms-md-2");
+          const directInp = el("input", "form-control form-control-sm");
+          directInp.type = "number";
+          directInp.step = "50";
+          directInp.value = String(currentOffsetMs);
+          directInp.placeholder = "ms";
+          const directBtn = el("button", "btn btn-sm btn-primary", "Set ms");
+          directBtn.type = "submit";
+          directForm.append(directInp, directBtn);
+          directForm.addEventListener("submit", (ev) => {
+            ev.preventDefault();
+            const val = parseInt(directInp.value, 10);
+            if (Number.isFinite(val)) saveOffset(val);
+          });
+          nudgeRow.appendChild(directForm);
+
+          if (t.youtube_id) {
+            const ytLink = el("a", "btn btn-sm btn-ghost-secondary ms-auto", "Open on YouTube ↗");
+            ytLink.href = "https://www.youtube.com/watch?v=" + encodeURIComponent(t.youtube_id);
+            ytLink.target = "_blank";
+            ytLink.rel = "noopener noreferrer";
+            nudgeRow.appendChild(ytLink);
+          }
+          syncWrap.appendChild(nudgeRow);
+
+          // Parse LRC lines for anchor calculator
+          const lrcLines = [];
+          if (typeof t.lyrics_lrc === "string" && t.lyrics_lrc) {
+            const re = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)/;
+            t.lyrics_lrc.split(/\r?\n/).forEach((line) => {
+              if (lrcLines.length >= 12) return;
+              const m = re.exec(line.trim());
+              if (!m) return;
+              const txt = (m[4] || "").trim();
+              if (!txt) return;
+              const min = parseInt(m[1], 10);
+              const sec = parseInt(m[2], 10);
+              const frac = m[3] ? parseInt(m[3].padEnd(3, "0"), 10) : 0;
+              const ms = (min * 60 + sec) * 1000 + frac;
+              const disp = min + ":" + String(sec).padStart(2, "0") + "." + String(Math.floor(frac / 100));
+              lrcLines.push({ ms, label: "[" + disp + "] " + txt.slice(0, 48) });
+            });
+          }
+
+          if (lrcLines.length > 0) {
+            const calcForm = el("form", "row g-2 align-items-end");
+            const lineCol = el("div", "col-md-6");
+            lineCol.appendChild(el("label", "form-label form-label-sm mb-1", "1. Pick an anchor lyric line (LRC time)"));
+            const lineSel = el("select", "form-select form-select-sm");
+            lrcLines.forEach((ln) => {
+              const o = el("option", "", ln.label);
+              o.value = String(ln.ms);
+              lineSel.appendChild(o);
+            });
+            lineCol.appendChild(lineSel);
+
+            const actualCol = el("div", "col-md-4");
+            actualCol.appendChild(el("label", "form-label form-label-sm mb-1", "2. Actual YouTube time (mm:ss.s or sec)"));
+            const actualInp = el("input", "form-control form-control-sm");
+            actualInp.type = "text";
+            actualInp.placeholder = "e.g. 0:19.4 or 19.4";
+            actualCol.appendChild(actualInp);
+
+            const calcBtnCol = el("div", "col-md-2");
+            const calcBtn = el("button", "btn btn-sm btn-primary w-100", "Calc & Save");
+            calcBtn.type = "submit";
+            calcBtnCol.appendChild(calcBtn);
+
+            calcForm.append(lineCol, actualCol, calcBtnCol);
+            calcForm.addEventListener("submit", (ev) => {
+              ev.preventDefault();
+              const raw = actualInp.value.trim();
+              if (!raw) return;
+              let actualMs = NaN;
+              if (raw.includes(":")) {
+                const parts = raw.split(":");
+                const m = parseFloat(parts[0]);
+                const s = parseFloat(parts[1]);
+                if (Number.isFinite(m) && Number.isFinite(s)) actualMs = (m * 60 + s) * 1000;
+              } else {
+                const s = parseFloat(raw);
+                if (Number.isFinite(s)) actualMs = s * 1000;
+              }
+              if (!Number.isFinite(actualMs)) {
+                showToast("Enter time as mm:ss.s or seconds", true);
+                return;
+              }
+              const lrcMs = parseInt(lineSel.value, 10) || 0;
+              saveOffset(actualMs - lrcMs);
+            });
+            syncWrap.appendChild(calcForm);
+          }
+
+          syncTd.appendChild(syncWrap);
+          syncTr.appendChild(syncTd);
+          tbody.appendChild(syncTr);
+
+          // Collapsible inline Backdrop Candidate Picker row
+          const backdropTr = el("tr", "d-none");
+          const backdropTd = el("td");
+          backdropTd.colSpan = 6;
+          const bdWrap = el("div", "py-2");
+          if (candidates.length === 0) {
+            bdWrap.appendChild(el("div", "small text-secondary", "No backdrop candidates stored yet. Click Reanalyze to fetch candidates."));
+          } else {
+            const hasFullUrls = candidates.some((c) => Boolean(c && c.full_url));
+            if (!hasFullUrls) {
+              bdWrap.appendChild(el("div", "small text-warning mb-2", "These candidates were fetched before direct switching was added. Click Reanalyze once to enable switching."));
+            }
+            const grid = el("div", "backdrop-grid");
+            const cardBtns = [];
+            candidates.forEach((c) => {
+              if (!c || !c.id || !c.thumb_url) return;
+              const cardBtn = el("button", "backdrop-card");
+              cardBtn.type = "button";
+              cardBtn.disabled = !c.full_url;
+              const img = el("img", "backdrop-thumb");
+              img.src = c.thumb_url;
+              img.alt = c.id;
+              img.loading = "lazy";
+              const meta = el("div", "backdrop-meta");
+              meta.appendChild(el("span", "", c.style || "photo"));
+              meta.appendChild(el("span", "", c.source || ""));
+              cardBtn.append(img, meta);
+              cardBtn.addEventListener("click", async () => {
+                cardBtns.forEach((b) => { b.disabled = true; });
+                showToast("Applying backdrop (re-baking depth blur & layout)...");
+                try {
+                  await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id) + "/backdrop", {
+                    method: "POST",
+                    body: JSON.stringify({ candidate_id: c.id }),
+                  });
+                  showToast("Backdrop updated");
+                  reload();
+                } catch (err) {
+                  showToast(err.message, true);
+                  cardBtns.forEach((b) => { b.disabled = false; });
+                }
+              });
+              cardBtns.push(cardBtn);
+              grid.appendChild(cardBtn);
+            });
+            bdWrap.appendChild(grid);
+          }
+          backdropTd.appendChild(bdWrap);
+          backdropTr.appendChild(backdropTd);
+          tbody.appendChild(backdropTr);
+
+          // Toggle handlers (mutually exclusive per track row)
+          editBtn.addEventListener("click", () => {
+            const wasHidden = editTr.classList.contains("d-none");
+            syncTr.classList.add("d-none");
+            backdropTr.classList.add("d-none");
+            editTr.classList.toggle("d-none", !wasHidden);
+          });
+          syncBtn.addEventListener("click", () => {
+            const wasHidden = syncTr.classList.contains("d-none");
+            editTr.classList.add("d-none");
+            backdropTr.classList.add("d-none");
+            syncTr.classList.toggle("d-none", !wasHidden);
+          });
+          bdBtn.addEventListener("click", () => {
+            const wasHidden = backdropTr.classList.contains("d-none");
+            editTr.classList.add("d-none");
+            syncTr.classList.add("d-none");
+            backdropTr.classList.toggle("d-none", !wasHidden);
+          });
         });
       }
 
@@ -4454,6 +4646,7 @@
       case "track_update":
       case "track_reorder":
       case "track_reanalyze":
+      case "track_backdrop":
         return "badge bg-yellow-lt";
       case "login":
         return "badge bg-azure-lt";

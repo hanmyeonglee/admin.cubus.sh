@@ -34,7 +34,7 @@ import (
 var embeddedFS embed.FS
 
 const (
-	adminCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+	adminCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://th.wallhaven.cc https://cdn.pixabay.com https://pixabay.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 	healthPingTimeout     = 1500 * time.Millisecond
 	maxMutationBody       = 32 << 10
@@ -228,6 +228,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /api/services/{name}/tracks/{id}", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTrackPatch)))
 	mux.Handle("POST /api/services/{name}/tracks/reorder", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTracksReorder)))
 	mux.Handle("POST /api/services/{name}/tracks/{id}/reanalyze", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTrackReanalyze)))
+	mux.Handle("POST /api/services/{name}/tracks/{id}/backdrop", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTrackBackdrop)))
 	mux.Handle("DELETE /api/services/{name}/tracks/{id}", s.requireAuthWrite(http.HandlerFunc(s.handleServiceTrackDelete)))
 
 	return mux
@@ -1612,6 +1613,35 @@ func (s *Server) handleServiceTrackReanalyze(w http.ResponseWriter, r *http.Requ
 	if status >= 200 && status < 300 {
 		p, _ := auth.PrincipalFromContext(r.Context())
 		s.recordAudit(r.Context(), p, r, "track_reanalyze", svc, id, nil)
+	}
+	writeRawJSON(w, status, raw)
+}
+
+func (s *Server) handleServiceTrackBackdrop(w http.ResponseWriter, r *http.Request) {
+	svc, err := clients.ValidateServiceName(r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid service name"})
+		return
+	}
+	id, err := clients.ValidateResourceID(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid track id"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil || !json.Valid(body) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	raw, status, err := s.services.Proxy(r.Context(), svc, http.MethodPost, "/admin/v1/tracks/"+url.PathEscape(id)+"/backdrop", nil, body)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if status >= 200 && status < 300 {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		s.recordAudit(r.Context(), p, r, "track_backdrop", svc, id, json.RawMessage(body))
 	}
 	writeRawJSON(w, status, raw)
 }
