@@ -4320,6 +4320,9 @@
           dnBtn.disabled = idx === tracks.length - 1;
           dnBtn.addEventListener("click", () => move(1));
 
+          const editBtn = el("button", "btn btn-sm btn-outline-secondary", "Edit");
+          editBtn.type = "button";
+
           const reBtn = el("button", "btn btn-sm btn-outline-primary", "Reanalyze");
           reBtn.type = "button";
           reBtn.addEventListener("click", async () => {
@@ -4349,10 +4352,75 @@
             }
           });
 
-          group.append(upBtn, dnBtn, reBtn, delBtn);
+          group.append(upBtn, dnBtn, editBtn, reBtn, delBtn);
           actTd.appendChild(group);
           tr.appendChild(actTd);
           tbody.appendChild(tr);
+
+          // Collapsible inline edit row for Title / Artist / Lyrics Type / Offset
+          const editTr = el("tr", "d-none");
+          const editTd = el("td");
+          editTd.colSpan = 6;
+          const editForm = el("form", "row g-2 align-items-end py-2");
+
+          const titleCol = el("div", "col-md-4");
+          titleCol.appendChild(el("label", "form-label form-label-sm mb-1", "Title"));
+          const titleInp = el("input", "form-control form-control-sm");
+          titleInp.type = "text";
+          titleInp.value = t.title || "";
+          titleCol.appendChild(titleInp);
+
+          const artistCol = el("div", "col-md-4");
+          artistCol.appendChild(el("label", "form-label form-label-sm mb-1", "Artist"));
+          const artistInp = el("input", "form-control form-control-sm");
+          artistInp.type = "text";
+          artistInp.value = t.artist || "";
+          artistCol.appendChild(artistInp);
+
+          const ltCol = el("div", "col-md-2");
+          ltCol.appendChild(el("label", "form-label form-label-sm mb-1", "Lyrics"));
+          const ltSel = el("select", "form-select form-select-sm");
+          ["synced", "plain", "none"].forEach((v) => {
+            const o = el("option", "", v);
+            o.value = v;
+            if (v === t.lyrics_type) o.selected = true;
+            ltSel.appendChild(o);
+          });
+          ltCol.appendChild(ltSel);
+
+          const saveCol = el("div", "col-md-2 d-flex gap-1");
+          const saveBtn = el("button", "btn btn-sm btn-primary", "Save");
+          saveBtn.type = "submit";
+          const cancelBtn = el("button", "btn btn-sm btn-outline-secondary", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.addEventListener("click", () => editTr.classList.add("d-none"));
+          saveCol.append(saveBtn, cancelBtn);
+
+          editForm.append(titleCol, artistCol, ltCol, saveCol);
+          editForm.addEventListener("submit", async (ev) => {
+            ev.preventDefault();
+            saveBtn.disabled = true;
+            try {
+              await apiFetch("/api/services/" + encodeURIComponent(activeService) + "/tracks/" + encodeURIComponent(t.id), {
+                method: "PATCH",
+                body: JSON.stringify({
+                  title: titleInp.value.trim(),
+                  artist: artistInp.value.trim(),
+                  lyrics_type: ltSel.value,
+                }),
+              });
+              showToast("Saved track metadata");
+              reload();
+            } catch (err) {
+              showToast(err.message, true);
+              saveBtn.disabled = false;
+            }
+          });
+
+          editBtn.addEventListener("click", () => editTr.classList.toggle("d-none"));
+          editTd.appendChild(editForm);
+          editTr.appendChild(editTd);
+          tbody.appendChild(editTr);
         });
       }
 
