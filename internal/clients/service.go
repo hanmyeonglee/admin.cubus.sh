@@ -26,10 +26,12 @@ import (
 
 const (
 	serviceCallTimeout    = 10 * time.Second
+	statsCallTimeout      = 5 * time.Second
 	manifestProbeTimeout  = 2 * time.Second
 	accessOverviewTimeout = 6 * time.Second
 	accessDomainTimeout   = 4 * time.Second
 	serviceMaxResp        = 2 << 20
+	statsMaxResp          = 256 << 10
 )
 
 var (
@@ -147,11 +149,12 @@ type resolvedTarget struct {
 }
 
 type ServiceClient struct {
-	cfg       config.Config
-	ops       *OpsClient
-	transport *http.Transport
-	client    *http.Client
-	localIPs  map[netip.Addr]struct{}
+	cfg         config.Config
+	ops         *OpsClient
+	transport   *http.Transport
+	client      *http.Client
+	statsClient *http.Client
+	localIPs    map[netip.Addr]struct{}
 }
 
 func NewServiceClient(cfg config.Config, ops *OpsClient) *ServiceClient {
@@ -164,11 +167,12 @@ func NewServiceClient(cfg config.Config, ops *OpsClient) *ServiceClient {
 	// Never inherit HTTP_PROXY/HTTPS_PROXY for internal admin API traffic carrying bearer tokens.
 	tr.Proxy = nil
 	return &ServiceClient{
-		cfg:       cfg,
-		ops:       ops,
-		transport: tr,
-		client:    newServiceHTTPClient(tr, serviceCallTimeout),
-		localIPs:  collectLocalInterfaceIPs(),
+		cfg:         cfg,
+		ops:         ops,
+		transport:   tr,
+		client:      newServiceHTTPClient(tr, serviceCallTimeout),
+		statsClient: newServiceHTTPClient(tr, statsCallTimeout),
+		localIPs:    collectLocalInterfaceIPs(),
 	}
 }
 
@@ -897,6 +901,46 @@ func (c *ServiceClient) DeleteAPIKey(ctx context.Context, service, id string) (j
 	return c.ProxyWithCapability(ctx, service, "api_keys", http.MethodDelete, "/admin/v1/api-keys/"+url.PathEscape(validID), nil, nil)
 }
 
+func (c *ServiceClient) FetchStats(ctx context.Context, service string) (json.RawMessage, int, error) {
+	t, status, err := c.resolveValidatedTarget(ctx, service, "/admin/v1/stats")
+	if err != nil {
+		return nil, status, err
+	}
+	man, mStatus, mErr := c.fetchManifestForTarget(ctx, t)
+	if mErr != nil {
+		return nil, mStatus, mErr
+	}
+	if !man.HasCapability("stats") {
+		return nil, http.StatusForbidden, fmt.Errorf("%w: service %q does not advertise %q capability", ErrCapabilityUnsupported, t.Service, "stats")
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, statsCallTimeout)
+	defer cancel()
+
+	client := c.statsClient
+	if client == nil {
+		client = newServiceHTTPClient(c.transport, statsCallTimeout)
+	}
+	raw, upStatus, err := c.callTargetWithLimit(callCtx, client, t, http.MethodGet, "/admin/v1/stats", nil, nil, statsMaxResp)
+	if err != nil {
+		return nil, upStatus, err
+	}
+	if upStatus >= 300 && upStatus < 400 {
+		return nil, http.StatusBadGateway, errors.New("service stats API returned unexpected redirect")
+	}
+	if upStatus >= 200 && upStatus < 300 {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+			return nil, http.StatusBadGateway, errors.New("service stats API did not return a JSON object")
+		}
+		return json.RawMessage(trimmed), upStatus, nil
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, upStatus, fmt.Errorf("service stats API returned HTTP %d", upStatus)
+	}
+	return raw, upStatus, nil
+}
+
 func (c *ServiceClient) Proxy(ctx context.Context, service, method, relPath string, query url.Values, body []byte) (json.RawMessage, int, error) {
 	return c.ProxyWithTimeout(ctx, service, method, relPath, query, body, serviceCallTimeout)
 }
@@ -924,6 +968,10 @@ func (c *ServiceClient) callTarget(ctx context.Context, t resolvedTarget, method
 }
 
 func (c *ServiceClient) callTargetWithClient(ctx context.Context, client *http.Client, t resolvedTarget, method, relPath string, query url.Values, body []byte) (json.RawMessage, int, error) {
+	return c.callTargetWithLimit(ctx, client, t, method, relPath, query, body, serviceMaxResp)
+}
+
+func (c *ServiceClient) callTargetWithLimit(ctx context.Context, client *http.Client, t resolvedTarget, method, relPath string, query url.Values, body []byte, maxResp int64) (json.RawMessage, int, error) {
 	fullURL := t.BaseURL + relPath
 	if len(query) > 0 {
 		fullURL += "?" + query.Encode()
@@ -947,9 +995,12 @@ func (c *ServiceClient) callTargetWithClient(ctx context.Context, client *http.C
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, serviceMaxResp))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
 	if err != nil {
 		return nil, http.StatusBadGateway, err
+	}
+	if int64(len(respBody)) > maxResp {
+		return nil, http.StatusBadGateway, fmt.Errorf("service admin API response exceeds %d byte limit", maxResp)
 	}
 	if len(respBody) > 0 && !json.Valid(respBody) {
 		return nil, http.StatusBadGateway, errors.New("service admin API returned invalid JSON")

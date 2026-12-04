@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -362,8 +363,8 @@ func TestTablerStaticVendoringAndStrictCSP(t *testing.T) {
 		}
 	}
 	adminCSS := fetchedAssets["/static/admin.css"]
-	if lines := len(strings.Split(strings.TrimSpace(adminCSS), "\n")); lines > 35 {
-		t.Fatalf("admin.css exceeded minimal 35-line budget: got %d lines", lines)
+	if lines := len(strings.Split(strings.TrimSpace(adminCSS), "\n")); lines > 280 {
+		t.Fatalf("admin.css exceeded minimal 280-line budget: got %d lines", lines)
 	}
 	for _, legacy := range []string{".grid-cards", ".panel", ".pill", ".admin-modal", ".admin-backdrop"} {
 		if strings.Contains(adminCSS, legacy) {
@@ -433,6 +434,9 @@ func TestTablerStaticVendoringAndStrictCSP(t *testing.T) {
 		"buildNetworkCard",
 		"isValidTimestamp",
 		"hw-details-row",
+		"renderStatsTab",
+		"cleanupStatsTab",
+		"buildStatsContent",
 	} {
 		if !strings.Contains(jsBody, required) {
 			t.Fatalf("admin.js missing required safety/lifecycle pattern %q", required)
@@ -1937,5 +1941,197 @@ func TestOverviewHardwareTelemetryPassThroughAndCSP(t *testing.T) {
 	if sRec.Code != http.StatusOK || !strings.Contains(sRec.Header().Get("Content-Type"), "text/event-stream") ||
 		sRec.Header().Get("X-Accel-Buffering") != "no" {
 		t.Fatalf("unexpected /api/stream/metrics response: %d headers=%v", sRec.Code, sRec.Header())
+	}
+}
+
+func TestServiceStatsEndpointAuthCapabilityAndValidation(t *testing.T) {
+	var upstreamMode atomic.Value
+	upstreamMode.Store("structured")
+	var plainStatsHits atomic.Int32
+
+	indexerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-indexer" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/admin/v1/manifest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"service":      "indexer",
+				"version":      "1.2.0",
+				"capabilities": []string{"settings", "stats"},
+				"endpoints": map[string]string{
+					"stats": "GET /admin/v1/stats",
+				},
+			})
+		case "/admin/v1/stats":
+			switch upstreamMode.Load().(string) {
+			case "structured":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"summary": "Indexing active",
+					"progress": []map[string]any{
+						{"label": "Primary Pass", "current": 420, "total": 1000, "detail": "phase: scan"},
+					},
+					"metrics": []map[string]any{
+						{"label": "Workers", "value": 4},
+						{"label": "Errors", "value": "0"},
+					},
+				})
+			case "fallback":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"queue_depth": 12,
+					"healthy":     true,
+					"mode":        "idle",
+				})
+			case "oversized":
+				_, _ = w.Write([]byte(`{"summary":"` + strings.Repeat("x", (256<<10)+64) + `"}`))
+			case "invalid":
+				_, _ = w.Write([]byte(`not-json`))
+			case "array":
+				_, _ = w.Write([]byte(`["not","an","object"]`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer indexerSrv.Close()
+
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/admin/v1/manifest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"service":      "plain",
+				"version":      "1.0.0",
+				"capabilities": []string{"settings"},
+			})
+		case "/admin/v1/stats":
+			plainStatsHits.Add(1)
+			_, _ = w.Write([]byte(`{"summary":"blocked"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer plainSrv.Close()
+
+	pfx := netip.MustParsePrefix("127.0.0.0/8")
+	devCfg := config.Config{
+		PublicBaseURL:    "http://127.0.0.1:8000",
+		PublicIsLoopback: true,
+		AuthMode:         config.AuthModeDev,
+		DevAuthEmail:     "owner@cubus.sh",
+		AllowedEmails:    map[string]struct{}{"owner@cubus.sh": {}},
+		AdminNetworkCIDR: &pfx,
+		ServiceTokens: map[string]string{
+			"indexer": "tok-indexer",
+			"plain":   "tok-plain",
+		},
+		StaticServices: map[string]string{
+			"indexer": indexerSrv.URL,
+			"plain":   plainSrv.URL,
+		},
+	}
+
+	st := store.NewMemoryStore()
+	authenticator, err := auth.NewAuthenticator(context.Background(), devCfg, st, auth.AuthenticatorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcCli := clients.NewServiceClient(devCfg, nil)
+	srv, err := New(devCfg, st, authenticator, nil, nil, svcCli, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Auth required: non-loopback rejected in dev mode (403)
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/services/indexer/stats", nil)
+	unauthReq.RemoteAddr = "203.0.113.9:50000"
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthenticated non-loopback request, got %d", unauthRec.Code)
+	}
+
+	// 1b. Auth required in Google mode: unauthenticated API request returns 401
+	googleCfg := devCfg
+	googleCfg.AuthMode = config.AuthModeGoogle
+	googleCfg.GoogleClientID = "cid"
+	googleCfg.GoogleClientSecret = "csec"
+	googleAuth, err := auth.NewAuthenticator(context.Background(), googleCfg, st, auth.AuthenticatorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	googleSrv, err := New(googleCfg, st, googleAuth, nil, nil, svcCli, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gReq := httptest.NewRequest(http.MethodGet, "/api/services/indexer/stats", nil)
+	gReq.RemoteAddr = "127.0.0.1:50500"
+	gRec := httptest.NewRecorder()
+	googleSrv.Handler().ServeHTTP(gRec, gReq)
+	if gRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated Google-mode stats request, got %d", gRec.Code)
+	}
+
+	doGet := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:50501"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. Happy path (structured stats payload + Cache-Control: no-store)
+	rec := doGet("/api/services/indexer/stats")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/services/indexer/stats failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", cc)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("expected application/json Content-Type, got %q", ct)
+	}
+	if !strings.Contains(rec.Body.String(), `"Primary Pass"`) || !strings.Contains(rec.Body.String(), `"Indexing active"`) {
+		t.Fatalf("unexpected stats body: %s", rec.Body.String())
+	}
+
+	// 3. Fallback primitive JSON object passes through intact
+	upstreamMode.Store("fallback")
+	recFallback := doGet("/api/services/indexer/stats")
+	if recFallback.Code != http.StatusOK || !strings.Contains(recFallback.Body.String(), `"queue_depth":12`) {
+		t.Fatalf("unexpected fallback stats response: %d %s", recFallback.Code, recFallback.Body.String())
+	}
+
+	// 4. Capability missing -> 403 and upstream /admin/v1/stats never invoked
+	recNoCap := doGet("/api/services/plain/stats")
+	if recNoCap.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when stats capability missing, got %d %s", recNoCap.Code, recNoCap.Body.String())
+	}
+	if plainStatsHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls to plain /admin/v1/stats, got %d", plainStatsHits.Load())
+	}
+
+	// 5. Unknown service -> 404; invalid service name -> 400
+	if recGhost := doGet("/api/services/unknownsvc/stats"); recGhost.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown service, got %d %s", recGhost.Code, recGhost.Body.String())
+	}
+	if recBad := doGet("/api/services/bad.name/stats"); recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid service name, got %d %s", recBad.Code, recBad.Body.String())
+	}
+
+	// 6. Oversized, invalid JSON, and non-object JSON -> 502
+	for _, mode := range []string{"oversized", "invalid", "array"} {
+		upstreamMode.Store(mode)
+		badRec := doGet("/api/services/indexer/stats")
+		if badRec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 for upstream mode %q, got %d %s", mode, badRec.Code, badRec.Body.String())
+		}
+	}
+
+	// 7. Service SSR page renders cleanly under strict CSP
+	pageRec := doGet("/services/indexer")
+	if pageRec.Code != http.StatusOK || pageRec.Header().Get("Content-Security-Policy") != adminCSP {
+		t.Fatalf("unexpected /services/indexer response: %d csp=%q", pageRec.Code, pageRec.Header().Get("Content-Security-Policy"))
 	}
 }

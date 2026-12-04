@@ -206,6 +206,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/services/{name}/invites", s.requireAuthAPI(http.HandlerFunc(s.handleServiceInvitesList)))
 	mux.Handle("GET /api/services/{name}/api-keys", s.requireAuthAPI(http.HandlerFunc(s.handleServiceAPIKeysList)))
 	mux.Handle("GET /api/services/{name}/settings", s.requireAuthAPI(http.HandlerFunc(s.handleServiceSettingsGet)))
+	mux.Handle("GET /api/services/{name}/stats", s.requireAuthAPI(http.HandlerFunc(s.handleServiceStats)))
 	mux.Handle("GET /api/services/{name}/artifacts", s.requireAuthAPI(http.HandlerFunc(s.handleServiceArtifactsList)))
 	mux.Handle("GET /api/services/{name}/tracks", s.requireAuthAPI(http.HandlerFunc(s.handleServiceTracksList)))
 	mux.Handle("GET /api/audit", s.requireAuthAPI(http.HandlerFunc(s.handleAPIAudit)))
@@ -977,6 +978,25 @@ func (s *Server) handleServiceAPIKeysList(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleServiceSettingsGet(w http.ResponseWriter, r *http.Request) {
 	s.proxyServiceRead(w, r, "/admin/v1/settings", nil)
+}
+
+func (s *Server) handleServiceStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.services == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service discovery not configured"})
+		return
+	}
+	svc, err := clients.ValidateServiceName(r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid service name"})
+		return
+	}
+	raw, status, err := s.services.FetchStats(r.Context(), svc)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeRawJSON(w, status, raw)
 }
 
 func (s *Server) handleServiceArtifactsList(w http.ResponseWriter, r *http.Request) {

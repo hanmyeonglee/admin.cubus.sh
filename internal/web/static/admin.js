@@ -2662,6 +2662,7 @@
       case "invites": return "Invites";
       case "api_keys": return "API Keys";
       case "settings": return "Settings";
+      case "stats": return "Stats";
       case "artifacts": return "Artifacts";
       case "playlist": return "Playlist";
       case "playlist_sync": return "Sync";
@@ -3653,6 +3654,16 @@
     }
 
     const paneSeqs = new WeakMap();
+    const STATS_POLL_MS = 5000;
+    const statsState = {
+      active: false,
+      autoRefresh: true,
+      timer: null,
+      abort: null,
+      seq: 0,
+      pane: null,
+      refreshFn: null,
+    };
     const syncStudio = {
       trackId: null,
       player: null,
@@ -3660,6 +3671,49 @@
       tabBtn: null,
       tabPane: null,
     };
+
+    function clearStatsTimer() {
+      if (statsState.timer !== null) {
+        clearTimeout(statsState.timer);
+        statsState.timer = null;
+      }
+    }
+
+    function abortStatsRequest() {
+      if (statsState.abort) {
+        try { statsState.abort.abort(); } catch {}
+        statsState.abort = null;
+      }
+    }
+
+    function cleanupStatsTab() {
+      statsState.active = false;
+      statsState.seq += 1;
+      statsState.refreshFn = null;
+      clearStatsTimer();
+      abortStatsRequest();
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (!statsState.active) return;
+      if (document.hidden) {
+        clearStatsTimer();
+        abortStatsRequest();
+      } else if (statsState.autoRefresh && typeof statsState.refreshFn === "function") {
+        statsState.refreshFn();
+      }
+    });
+
+    window.addEventListener("pagehide", () => {
+      cleanupSyncStudio();
+      cleanupStatsTab();
+    });
+
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted && statsState.pane && statsState.pane.classList.contains("active")) {
+        loadTab("stats", statsState.pane);
+      }
+    });
 
     function cleanupSyncStudio() {
       if (syncStudio.pollTimer) {
@@ -3698,6 +3752,7 @@
       if (cap !== "playlist_sync") {
         cleanupSyncStudio();
       }
+      cleanupStatsTab();
       const seq = bumpPaneSeq(pane);
       const isStale = () => isPaneStale(pane, seq);
       clear(pane);
@@ -3707,6 +3762,7 @@
         else if (cap === "invites") await renderInvitesTab(pane, isStale);
         else if (cap === "api_keys") await renderAPIKeysTab(pane, isStale);
         else if (cap === "settings") await renderSettingsTab(pane, manifest.settings_schema || [], isStale);
+        else if (cap === "stats") await renderStatsTab(pane, isStale);
         else if (cap === "artifacts") await renderArtifactsTab(pane, "", isStale, true);
         else if (cap === "playlist") await renderPlaylistTab(pane, isStale);
         else if (cap === "playlist_sync") await renderPlaylistSyncTab(pane, isStale);
@@ -3767,6 +3823,9 @@
       if (cap === "playlist_sync") {
         syncStudio.tabBtn = btn;
         syncStudio.tabPane = pane;
+      }
+      if (cap === "stats") {
+        btn.addEventListener("hide.bs.tab", cleanupStatsTab);
       }
 
       btn.addEventListener("shown.bs.tab", () => {
@@ -4024,6 +4083,285 @@
       });
 
       container.appendChild(form);
+    }
+
+    function formatStatNumber(n) {
+      if (!Number.isFinite(n)) return "—";
+      if (Number.isInteger(n)) {
+        try { return n.toLocaleString("en-US"); } catch { return String(n); }
+      }
+      try {
+        return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+      } catch {
+        return String(n);
+      }
+    }
+
+    function formatStatValue(val) {
+      if (val === null || val === undefined) return "—";
+      if (typeof val === "boolean") return val ? "true" : "false";
+      if (typeof val === "number") return formatStatNumber(val);
+      if (typeof val === "string") return val !== "" ? val : "—";
+      try {
+        return JSON.stringify(val);
+      } catch {
+        return String(val);
+      }
+    }
+
+    function buildStatsContent(data) {
+      const frag = document.createDocumentFragment();
+      const obj = (data && typeof data === "object" && !Array.isArray(data)) ? data : {};
+
+      const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
+      if (summary) {
+        const bannerEl = el("div", "alert alert-info mb-3", summary);
+        bannerEl.setAttribute("role", "status");
+        frag.appendChild(bannerEl);
+      }
+
+      const progressItems = Array.isArray(obj.progress)
+        ? obj.progress.filter((it) => it && typeof it === "object" && !Array.isArray(it))
+        : [];
+      const metricItems = Array.isArray(obj.metrics)
+        ? obj.metrics.filter((it) => it && typeof it === "object" && !Array.isArray(it))
+        : [];
+
+      if (progressItems.length > 0) {
+        const sec = el("div", metricItems.length > 0 ? "mb-4" : "mb-0");
+        sec.appendChild(el("h3", "subheader mb-2", "Progress"));
+        const list = el("div", "stats-progress-list");
+
+        progressItems.forEach((item) => {
+          const card = el("div", "stats-progress-item");
+          const label = (typeof item.label === "string" && item.label.trim() !== "")
+            ? item.label.trim()
+            : "Progress";
+          const hasCurrent = isFiniteNum(item.current);
+          const hasTotal = isFiniteNum(item.total);
+          const curNum = hasCurrent ? Number(item.current) : 0;
+          const totNum = hasTotal ? Number(item.total) : 0;
+
+          const topRow = el("div", "d-flex flex-wrap align-items-baseline justify-content-between gap-2 mb-2");
+          topRow.appendChild(el("span", "fw-medium", label));
+
+          const prog = el("progress", "stats-progress");
+          prog.setAttribute("aria-label", label);
+
+          let ratioText = "";
+          if (hasCurrent && hasTotal && totNum > 0) {
+            const clampedCur = Math.max(0, Math.min(curNum, totNum));
+            const pct = (clampedCur / totNum) * 100;
+            ratioText = formatStatNumber(curNum) + " / " + formatStatNumber(totNum) + " (" + pct.toFixed(1) + "%)";
+            prog.max = totNum;
+            prog.value = clampedCur;
+          } else if (hasCurrent && hasTotal && totNum === 0 && curNum === 0) {
+            ratioText = "0 / 0 (0.0%)";
+            prog.max = 1;
+            prog.value = 0;
+          } else if (hasCurrent) {
+            ratioText = formatStatNumber(curNum);
+          } else if (hasTotal && totNum >= 0) {
+            ratioText = "— / " + formatStatNumber(totNum);
+          } else {
+            ratioText = "—";
+          }
+
+          topRow.appendChild(el("span", "text-secondary small tabular-nums", ratioText));
+          card.appendChild(topRow);
+          card.appendChild(prog);
+
+          const detail = typeof item.detail === "string" ? item.detail.trim() : "";
+          if (detail) {
+            card.appendChild(el("div", "text-secondary small mt-1 stats-detail", detail));
+          }
+          list.appendChild(card);
+        });
+
+        sec.appendChild(list);
+        frag.appendChild(sec);
+      }
+
+      if (metricItems.length > 0) {
+        const sec = el("div", "mb-0");
+        sec.appendChild(el("h3", "subheader mb-2", "Metrics"));
+        const grid = el("div", "stats-metrics-grid");
+
+        metricItems.forEach((item) => {
+          const card = el("div", "stats-metric-card");
+          const label = ((typeof item.label === "string" || typeof item.label === "number") && String(item.label).trim() !== "")
+            ? String(item.label).trim()
+            : "Metric";
+          card.appendChild(el("div", "stats-metric-label", label));
+          card.appendChild(el("div", "stats-metric-value tabular-nums", formatStatValue(item.value)));
+          const detail = typeof item.detail === "string" ? item.detail.trim() : "";
+          if (detail) {
+            card.appendChild(el("div", "text-secondary small mt-1 stats-detail", detail));
+          }
+          grid.appendChild(card);
+        });
+
+        sec.appendChild(grid);
+        frag.appendChild(sec);
+      }
+
+      if (progressItems.length === 0 && metricItems.length === 0) {
+        const reserved = new Set(["summary", "progress", "metrics"]);
+        const fallbackEntries = [];
+        Object.keys(obj).forEach((k) => {
+          if (reserved.has(k)) return;
+          const v = obj[k];
+          if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+            fallbackEntries.push([k, v]);
+          }
+        });
+        if (fallbackEntries.length > 0) {
+          const sec = el("div", "mb-0");
+          sec.appendChild(el("h3", "subheader mb-2", "Status"));
+          const grid = el("div", "stats-metrics-grid");
+          fallbackEntries.forEach(([k, v]) => {
+            const card = el("div", "stats-metric-card");
+            card.appendChild(el("div", "stats-metric-label", k));
+            card.appendChild(el("div", "stats-metric-value tabular-nums", formatStatValue(v)));
+            grid.appendChild(card);
+          });
+          sec.appendChild(grid);
+          frag.appendChild(sec);
+        } else if (!summary) {
+          const empty = el("div", "empty py-4");
+          empty.appendChild(el("p", "empty-title h4 mb-1", "No stats reported"));
+          empty.appendChild(el("p", "empty-subtitle text-secondary small mb-0", "This service returned no progress or metrics yet."));
+          frag.appendChild(empty);
+        }
+      }
+
+      return frag;
+    }
+
+    async function renderStatsTab(container, isStale) {
+      if (isStale && isStale()) return;
+
+      statsState.active = true;
+      statsState.pane = container;
+      const mountSeq = ++statsState.seq;
+      const isActiveMount = () => statsState.active && statsState.seq === mountSeq && (!isStale || !isStale());
+
+      clear(container);
+
+      const toolbar = el("div", "card-body border-bottom py-2 d-flex flex-wrap align-items-center justify-content-between gap-2");
+      const metaWrap = el("div", "d-flex flex-wrap align-items-center gap-2");
+      const updatedEl = el("span", "text-secondary small tabular-nums", "Loading stats…");
+      metaWrap.appendChild(updatedEl);
+      toolbar.appendChild(metaWrap);
+
+      const controls = el("div", "d-flex flex-wrap align-items-center gap-3");
+      const autoId = "stats-auto-refresh-" + mountSeq;
+      const autoLbl = el("label", "form-check form-switch mb-0");
+      autoLbl.setAttribute("for", autoId);
+      const autoCb = el("input", "form-check-input");
+      autoCb.id = autoId;
+      autoCb.type = "checkbox";
+      autoCb.setAttribute("role", "switch");
+      autoCb.checked = statsState.autoRefresh;
+      autoLbl.appendChild(autoCb);
+      autoLbl.appendChild(el("span", "form-check-label small", "Auto-refresh (5s)"));
+      controls.appendChild(autoLbl);
+
+      const refreshBtn = el("button", "btn btn-sm btn-outline-primary", "Refresh");
+      refreshBtn.type = "button";
+      controls.appendChild(refreshBtn);
+      toolbar.appendChild(controls);
+
+      const errorSlot = el("div", "card-body pb-0 d-none");
+      const contentBody = el("div", "card-body");
+      contentBody.appendChild(el("div", "text-secondary", "Loading stats…"));
+
+      container.appendChild(toolbar);
+      container.appendChild(errorSlot);
+      container.appendChild(contentBody);
+
+      let hasRenderedData = false;
+      let fetchSeq = 0;
+
+      function scheduleNextPoll() {
+        clearStatsTimer();
+        if (!isActiveMount() || !statsState.autoRefresh || document.hidden) return;
+        statsState.timer = setTimeout(() => {
+          statsState.timer = null;
+          if (!isActiveMount() || !statsState.autoRefresh || document.hidden) return;
+          fetchStatsOnce();
+        }, STATS_POLL_MS);
+      }
+
+      async function fetchStatsOnce() {
+        if (!isActiveMount()) return;
+        clearStatsTimer();
+        abortStatsRequest();
+
+        const reqSeq = ++fetchSeq;
+        const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+        statsState.abort = ctrl;
+        refreshBtn.disabled = true;
+
+        try {
+          const data = await apiFetch(
+            "/api/services/" + encodeURIComponent(activeService) + "/stats",
+            ctrl ? { signal: ctrl.signal } : undefined
+          );
+          if (!isActiveMount() || reqSeq !== fetchSeq) return;
+
+          hasRenderedData = true;
+          clear(errorSlot);
+          errorSlot.classList.add("d-none");
+
+          clear(contentBody);
+          contentBody.appendChild(buildStatsContent(data));
+          updatedEl.textContent = "Updated " + fmtTime(new Date().toISOString());
+        } catch (err) {
+          if ((err && err.name === "AbortError") || !isActiveMount() || reqSeq !== fetchSeq) return;
+          const errMsg = "Failed to load stats: " + (err && err.message ? err.message : "unknown error");
+          if (hasRenderedData) {
+            clear(errorSlot);
+            const alertEl = el("div", "alert alert-warning mb-0", errMsg + " (showing last snapshot)");
+            alertEl.setAttribute("role", "alert");
+            errorSlot.appendChild(alertEl);
+            errorSlot.classList.remove("d-none");
+          } else {
+            clear(contentBody);
+            const alertEl = el("div", "alert alert-danger mb-0", errMsg);
+            alertEl.setAttribute("role", "alert");
+            contentBody.appendChild(alertEl);
+            updatedEl.textContent = "Load failed";
+          }
+        } finally {
+          if (statsState.abort === ctrl) {
+            statsState.abort = null;
+          }
+          if (isActiveMount() && reqSeq === fetchSeq) {
+            refreshBtn.disabled = false;
+            scheduleNextPoll();
+          }
+        }
+      }
+
+      statsState.refreshFn = fetchStatsOnce;
+
+      refreshBtn.addEventListener("click", () => {
+        fetchStatsOnce();
+      });
+
+      autoCb.addEventListener("change", () => {
+        statsState.autoRefresh = autoCb.checked;
+        if (statsState.autoRefresh) {
+          if (!document.hidden && !statsState.abort) {
+            fetchStatsOnce();
+          }
+        } else {
+          clearStatsTimer();
+        }
+      });
+
+      await fetchStatsOnce();
     }
 
     async function renderArtifactsTab(container, queryStr, isStale, throwOnError) {

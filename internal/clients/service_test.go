@@ -458,3 +458,167 @@ func TestServiceClientAccessManifestCapabilitiesAndOverview(t *testing.T) {
 		t.Fatalf("expected legacy artifact manifest to serialize null user_capabilities/user_columns, got %s", string(rawModern))
 	}
 }
+
+func TestServiceClientFetchStats(t *testing.T) {
+	var statsMode atomic.Value
+	statsMode.Store("ok")
+	var noCapStatsCalls atomic.Int32
+	var redirectHits atomic.Int32
+
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHits.Add(1)
+		_, _ = w.Write([]byte(`{"summary":"should never be followed"}`))
+	}))
+	defer redirectTarget.Close()
+
+	statsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-metrics" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/admin/v1/manifest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"service":      "indexer",
+				"version":      "1.0.0",
+				"capabilities": []string{"settings", "stats"},
+				"endpoints": map[string]string{
+					"stats": "GET /admin/v1/stats",
+				},
+			})
+		case "/admin/v1/stats":
+			switch statsMode.Load().(string) {
+			case "ok":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"summary": "Syncing catalog",
+					"progress": []map[string]any{
+						{"label": "Basic Sync", "current": 1700, "total": 203620, "detail": "phase: batch"},
+					},
+					"metrics": []map[string]any{
+						{"label": "Active Channel", "value": "text"},
+						{"label": "429 Backoffs", "value": "0"},
+					},
+				})
+			case "oversized":
+				// > 256 KiB valid JSON object
+				payload := `{"summary":"` + strings.Repeat("a", statsMaxResp+128) + `"}`
+				_, _ = w.Write([]byte(payload))
+			case "exact_limit":
+				prefix := `{"summary":"`
+				suffix := `"}`
+				fill := statsMaxResp - len(prefix) - len(suffix)
+				_, _ = w.Write([]byte(prefix + strings.Repeat("b", fill) + suffix))
+			case "invalid_json":
+				_, _ = w.Write([]byte(`{"summary": broken`))
+			case "array_json":
+				_, _ = w.Write([]byte(`[1,2,3]`))
+			case "null_json":
+				_, _ = w.Write([]byte(`null`))
+			case "empty_200":
+				w.WriteHeader(http.StatusOK)
+			case "redirect":
+				w.Header().Set("Location", redirectTarget.URL)
+				w.WriteHeader(http.StatusFound)
+			case "upstream_503":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"worker busy"}`))
+			case "upstream_503_empty":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer statsSrv.Close()
+
+	noCapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/admin/v1/manifest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"service":      "plain",
+				"capabilities": []string{"settings"},
+			})
+		case "/admin/v1/stats":
+			noCapStatsCalls.Add(1)
+			_, _ = w.Write([]byte(`{"summary":"should never be reached"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer noCapSrv.Close()
+
+	cli := NewServiceClient(config.Config{
+		ServiceTokens: map[string]string{
+			"indexer": "tok-metrics",
+			"plain":   "tok-plain",
+		},
+		StaticServices: map[string]string{
+			"indexer": statsSrv.URL,
+			"plain":   noCapSrv.URL,
+			"notoken": statsSrv.URL,
+		},
+	}, nil)
+
+	// 1. Happy path
+	raw, status, err := cli.FetchStats(context.Background(), "indexer")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("FetchStats(indexer) failed: status=%d err=%v", status, err)
+	}
+	if !strings.Contains(string(raw), `"Basic Sync"`) || !strings.Contains(string(raw), `"Active Channel"`) {
+		t.Fatalf("unexpected stats payload: %s", string(raw))
+	}
+
+	// 2. Missing "stats" capability -> 403 ErrCapabilityUnsupported without hitting upstream /admin/v1/stats
+	if _, st, err := cli.FetchStats(context.Background(), "plain"); st != http.StatusForbidden || !errors.Is(err, ErrCapabilityUnsupported) {
+		t.Fatalf("expected 403 ErrCapabilityUnsupported for plain, got status=%d err=%v", st, err)
+	}
+	if noCapStatsCalls.Load() != 0 {
+		t.Fatalf("expected upstream /admin/v1/stats not to be called when capability missing, got %d", noCapStatsCalls.Load())
+	}
+
+	// 3. Invalid name, unknown service, missing token
+	if _, st, err := cli.FetchStats(context.Background(), "../bad"); st != http.StatusBadRequest || !errors.Is(err, ErrInvalidServiceName) {
+		t.Fatalf("expected 400 ErrInvalidServiceName, got status=%d err=%v", st, err)
+	}
+	if _, st, err := cli.FetchStats(context.Background(), "ghost"); st != http.StatusNotFound || !errors.Is(err, ErrServiceNotFound) {
+		t.Fatalf("expected 404 ErrServiceNotFound, got status=%d err=%v", st, err)
+	}
+	if _, st, err := cli.FetchStats(context.Background(), "notoken"); st != http.StatusPreconditionFailed || !errors.Is(err, ErrServiceUnauth) {
+		t.Fatalf("expected 412 ErrServiceUnauth, got status=%d err=%v", st, err)
+	}
+
+	// 4. Exact 256 KiB limit succeeds; > 256 KiB fails with 502
+	statsMode.Store("exact_limit")
+	if rawLim, st, err := cli.FetchStats(context.Background(), "indexer"); err != nil || st != http.StatusOK || len(rawLim) != statsMaxResp {
+		t.Fatalf("expected exact 256 KiB payload to succeed, got status=%d len=%d err=%v", st, len(rawLim), err)
+	}
+	statsMode.Store("oversized")
+	if _, st, err := cli.FetchStats(context.Background(), "indexer"); st != http.StatusBadGateway || err == nil {
+		t.Fatalf("expected 502 for oversized stats payload, got status=%d err=%v", st, err)
+	}
+
+	// 5. Invalid JSON / non-object JSON / empty 200 -> 502; 302 empty-body redirect hits FetchStats 3xx guard and is never followed
+	for _, mode := range []string{"invalid_json", "array_json", "null_json", "empty_200"} {
+		statsMode.Store(mode)
+		if _, st, err := cli.FetchStats(context.Background(), "indexer"); st != http.StatusBadGateway || err == nil {
+			t.Fatalf("expected 502 for mode %q, got status=%d err=%v", mode, st, err)
+		}
+	}
+	statsMode.Store("redirect")
+	if _, st, err := cli.FetchStats(context.Background(), "indexer"); st != http.StatusBadGateway || err == nil || !strings.Contains(err.Error(), "unexpected redirect") {
+		t.Fatalf("expected 502 unexpected redirect error, got status=%d err=%v", st, err)
+	}
+	if redirectHits.Load() != 0 {
+		t.Fatalf("expected redirect target never to be followed, got %d hits", redirectHits.Load())
+	}
+
+	// 6. Upstream 503 with JSON error forwards 503; empty 503 returns error
+	statsMode.Store("upstream_503")
+	if raw503, st, err := cli.FetchStats(context.Background(), "indexer"); err != nil || st != http.StatusServiceUnavailable || !strings.Contains(string(raw503), "worker busy") {
+		t.Fatalf("expected forwarded 503 JSON error, got status=%d err=%v raw=%s", st, err, string(raw503))
+	}
+	statsMode.Store("upstream_503_empty")
+	if _, st, err := cli.FetchStats(context.Background(), "indexer"); st != http.StatusServiceUnavailable || err == nil {
+		t.Fatalf("expected 503 error for empty upstream 503, got status=%d err=%v", st, err)
+	}
+}
